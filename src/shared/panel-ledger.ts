@@ -1,9 +1,33 @@
-import type { PanelPatch, PersistedPanelRecord, StoryPanel, StoryTurn } from './types.js';
+import type { PanelPatch, PanelPriority, PersistedPanelRecord, StoryPanel, StoryTurn } from './types.js';
 
 /** Internal `_`-prefixed branch var key (excluded from raw Campaign Vars JSON dump,
  *  automatically snapshotted per turn & rolled back on Fork/Revert, and cleanly
  *  rehydrated into readable Markdown after `/compact`). */
 export const PERSISTED_PANELS_VAR_KEY = '_persistedPanels';
+
+const CORE_PANEL_RE =
+  /(canon|entity|character|ledger|inventory|threads|relationship|info_gap|fact|world_rule|quest|档案|账本|关系网|道具|契约|伏笔|信息差|人物|红线|法则|设定)/i;
+const LOW_PANEL_RE = /(hud|decor|theme|css|banner|fx|widget|装饰|外观|背景|立绘)/i;
+
+export function inferPanelPriority(panel: {
+  key?: string;
+  title?: string;
+  priority?: PanelPriority;
+}): PanelPriority {
+  if (panel.priority === 'core' || panel.priority === 'normal' || panel.priority === 'low') {
+    return panel.priority;
+  }
+  const probe = `${panel.key || ''} ${panel.title || ''}`;
+  if (CORE_PANEL_RE.test(probe)) return 'core';
+  if (LOW_PANEL_RE.test(probe)) return 'low';
+  return 'normal';
+}
+
+function panelPriorityRank(p: PanelPriority): number {
+  if (p === 'core') return 0;
+  if (p === 'normal') return 1;
+  return 2;
+}
 
 interface MarkdownSection {
   /** Heading level (1-6), or 0 for leading preamble before the first heading */
@@ -423,12 +447,17 @@ export function readPersistedPanelsFromVars(
     const content = typeof rec.content === 'string' ? rec.content.trim() : '';
     if (!key || !title || !content || seen.has(key)) continue;
     seen.add(key);
+    const priority: PanelPriority | undefined =
+      rec.priority === 'core' || rec.priority === 'normal' || rec.priority === 'low'
+        ? rec.priority
+        : undefined;
     out.push({
       key,
       title,
       content,
       collapsible: rec.collapsible !== false,
       defaultCollapsed: Boolean(rec.defaultCollapsed),
+      ...(priority ? { priority } : {}),
       ...(typeof rec.updatedFloor === 'number' ? { updatedFloor: rec.updatedFloor } : {}),
     });
   }
@@ -451,6 +480,9 @@ export function normalizePanelPatchesInput(raw: unknown): PanelPatch[] {
     if (typeof obj.title === 'string' && obj.title.trim()) patch.title = obj.title.trim();
     if (typeof obj.collapsible === 'boolean') patch.collapsible = obj.collapsible;
     if (typeof obj.defaultCollapsed === 'boolean') patch.defaultCollapsed = obj.defaultCollapsed;
+    if (obj.priority === 'core' || obj.priority === 'normal' || obj.priority === 'low') {
+      patch.priority = obj.priority;
+    }
     if (obj.remove === true) patch.remove = true;
     if (typeof obj.content === 'string') patch.content = obj.content;
 
@@ -561,12 +593,15 @@ export function resolveCommitPanelsAndPersistedState(params: {
     const shouldPersist = Boolean(key && (p.persist === true || (alreadyPersisted && p.persist !== false)));
 
     if (shouldPersist && key) {
+      const prevRec = persistedMap.get(key);
+      const nextPriority = p.priority ?? prevRec?.priority;
       persistedMap.set(key, {
         key,
         title: p.title,
         content: p.content,
         collapsible: p.collapsible !== false,
         defaultCollapsed: Boolean(p.defaultCollapsed),
+        ...(nextPriority ? { priority: nextPriority } : {}),
         updatedFloor: commitFloor,
       });
       persistedChanged = true;
@@ -614,6 +649,7 @@ export function resolveCommitPanelsAndPersistedState(params: {
     }
 
     const nextTitle = patch.title || existing?.title || key;
+    const nextPriority = patch.priority ?? existing?.priority;
     persistedMap.set(key, {
       key,
       title: nextTitle,
@@ -630,6 +666,7 @@ export function resolveCommitPanelsAndPersistedState(params: {
           : existing
             ? existing.defaultCollapsed
             : true,
+      ...(nextPriority ? { priority: nextPriority } : {}),
       updatedFloor: commitFloor,
     });
     persistedChanged = true;
@@ -644,6 +681,7 @@ export function resolveCommitPanelsAndPersistedState(params: {
     content: rec.content,
     collapsible: rec.collapsible,
     defaultCollapsed: rec.defaultCollapsed,
+    ...(rec.priority ? { priority: rec.priority } : {}),
     persist: true,
   }));
   const seenKeys = new Set(nextPersisted.map((r) => r.key));
@@ -659,26 +697,51 @@ export function resolveCommitPanelsAndPersistedState(params: {
 /**
  * Render persisted panels into a clean Markdown block for SessionStart / post-`/compact`
  * rehydration so the model immediately sees the latest merged state without bloated JSON.
+ * Prioritizes `core` ledgers ahead of `normal` / `low` panels so core canon/character
+ * ledgers are never truncated by decorative panels, and lists overflow panels as compact pointers.
  */
 export function formatPersistedPanelsForRehydration(
   panels: PersistedPanelRecord[],
-  maxTotalChars = 12000,
+  maxTotalChars = 18000,
 ): string {
   if (!panels || panels.length === 0) return '';
+  const ordered = panels
+    .map((panel, idx) => ({ panel, idx, rank: panelPriorityRank(inferPanelPriority(panel)) }))
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map((x) => x.panel);
+
   const blocks: string[] = [];
+  const omittedPointers: string[] = [];
   let used = 0;
-  for (const p of panels) {
+
+  for (const p of ordered) {
     const header = `### ${p.title}（\`key: "${p.key}"\`）`;
     const body = p.content.trim();
     const block = `${header}\n${body}`;
-    if (used + block.length > maxTotalChars && blocks.length > 0) {
-      const remaining = Math.max(200, maxTotalChars - used - header.length - 40);
-      blocks.push(`${header}\n${body.slice(0, remaining)}\n…[其余面板内容已截断]`);
-      break;
+    if (used + block.length > maxTotalChars) {
+      if (blocks.length === 0) {
+        const remaining = Math.max(200, maxTotalChars - header.length - 40);
+        blocks.push(`${header}\n${body.slice(0, remaining)}\n…[其余面板内容已截断]`);
+        used += blocks[0].length;
+      } else if (maxTotalChars - used >= header.length + 280 && inferPanelPriority(p) === 'core') {
+        const remaining = Math.max(200, maxTotalChars - used - header.length - 40);
+        blocks.push(`${header}\n${body.slice(0, remaining)}\n…[其余面板内容已截断]`);
+        used = maxTotalChars;
+      } else {
+        omittedPointers.push(
+          `- _[已折叠，未展开] ${p.title}（\`key: "${p.key}"\` · ${body.length} 字；需要完整内容可调 \`rp_recall_floors({ includePanels: true })\` 查阅）_`,
+        );
+      }
+      continue;
     }
     blocks.push(block);
     used += block.length;
   }
+
+  if (omittedPointers.length > 0) {
+    blocks.push('### 其余持久化面板索引（因重注字符预算已折叠）\n' + omittedPointers.join('\n'));
+  }
+
   return (
     '## 当前持久化状态面板快照（Persisted Panels · 后续楼层自动继承，仅变更项传 `panelPatches`）\n' +
     blocks.join('\n\n')

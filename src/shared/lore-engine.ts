@@ -1,6 +1,8 @@
 import type {
   CharacterCardData,
   LorebookEntry,
+  LoreBudgetDeferredItem,
+  LoreScanScope,
   StoryTurn,
   WorldbookData,
 } from './types.js';
@@ -11,13 +13,35 @@ const LORE_CJK_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g;
 /**
  * CJK-aware conservative token estimator (~0.72 tokens/CJK char, ~0.30 tokens/ASCII char).
  */
-export function estimateLoreTextTokens(text: string): number {
+export function estimateTextTokens(text: string): number {
   const s = String(text || '');
   if (!s) return 0;
   const cjkMatches = s.match(LORE_CJK_RE);
   const cjkCount = cjkMatches ? cjkMatches.length : 0;
   const otherCount = Math.max(0, s.length - cjkCount);
   return Math.ceil(cjkCount * 0.72 + otherCount * 0.3);
+}
+
+export interface AnnotatedLoreEntry {
+  key: string;
+  source: string;
+  entry: LorebookEntry;
+}
+
+export interface TriggeredLoreMatch {
+  key: string;
+  source: string;
+  entry: LorebookEntry;
+  matchedKeys: string[];
+  recursionDepth: number;
+  /** True when the entry matched directly against the current turn's `lastUserInput` */
+  directInputHit?: boolean;
+}
+
+export interface BudgetedLoreScanResult {
+  admitted: TriggeredLoreMatch[];
+  deferred: LoreBudgetDeferredItem[];
+  admittedTokens: number;
 }
 
 export interface LoreSearchOptions {
@@ -39,23 +63,9 @@ export interface LoreSearchResult {
   hasMore: boolean;
   nextOffset?: number;
   nextCharOffset?: number;
-  /** Entries actually returned in this call */
+  /** Entries actually returned in this call (for active-arc compaction tracking) */
   matchedEntries?: Array<{ key: string; comment: string; source: string }>;
   formattedText: string;
-}
-
-export interface AnnotatedLoreEntry {
-  key: string;
-  source: string;
-  entry: LorebookEntry;
-}
-
-export interface TriggeredLoreMatch {
-  key: string;
-  source: string;
-  entry: LorebookEntry;
-  matchedKeys: string[];
-  recursionDepth: number;
 }
 
 export interface LoreKeywordMatchOptions {
@@ -207,15 +217,45 @@ export function evaluateSelectiveLogic(entry: LorebookEntry, haystack: string): 
   }
 }
 
+function formatTurnCompactForFocusedScan(t: StoryTurn): string {
+  const parts: string[] = [t.userMessage || ''];
+  if (t.status?.location) parts.push(t.status.location);
+  if (t.status?.summary) parts.push(t.status.summary);
+  if (t.status?.outfit) parts.push(t.status.outfit);
+  if (t.tags && typeof t.tags === 'object') {
+    for (const [k, v] of Object.entries(t.tags)) {
+      parts.push(`${k} ${v}`);
+    }
+  }
+  if (t.comment) parts.push(t.comment);
+  return parts.filter(Boolean).join('\n');
+}
+
 function buildScanCorpus(
   lastUserInput: string,
   recentTurns: StoryTurn[],
   depth: number,
+  scanScope: LoreScanScope = 'full',
 ): string {
   if (depth <= 0) return lastUserInput;
+  const slice = recentTurns.slice(-depth);
+  if (scanScope === 'focused') {
+    // Focused scan: full prose ONLY for the immediately preceding turn; older turns contribute
+    // userMessage + structured metadata (location/summary/tags/comment) to prevent large-turn false positives.
+    const parts: string[] = [lastUserInput];
+    for (let i = 0; i < slice.length; i++) {
+      const t = slice[i];
+      if (i === slice.length - 1) {
+        parts.push(`${t.userMessage}\n${t.game}`);
+      } else {
+        parts.push(formatTurnCompactForFocusedScan(t));
+      }
+    }
+    return parts.join('\n');
+  }
   return [
     lastUserInput,
-    ...recentTurns.slice(-depth).map((t) => `${t.userMessage}\n${t.game}`),
+    ...slice.map((t) => `${t.userMessage}\n${t.game}`),
   ].join('\n');
 }
 
@@ -265,16 +305,18 @@ export function scanTriggeredLoreAdvanced(params: {
   alreadyInjectedKeys: Set<string>;
   defaultScanDepth?: number;
   maxRecursion?: number;
+  scanScope?: LoreScanScope;
 }): TriggeredLoreMatch[] {
   const { allEntries, lastUserInput, recentTurns, alreadyInjectedKeys } = params;
   const defaultScanDepth = Math.max(0, Math.floor(params.defaultScanDepth ?? 3));
   const maxRecursion = Math.max(0, Math.floor(params.maxRecursion ?? 2));
+  const scanScope: LoreScanScope = params.scanScope === 'focused' ? 'focused' : 'full';
 
   const corpusCache = new Map<number, string>();
   const getCorpus = (depth: number): string => {
     let cached = corpusCache.get(depth);
     if (cached === undefined) {
-      cached = buildScanCorpus(lastUserInput, recentTurns, depth);
+      cached = buildScanCorpus(lastUserInput, recentTurns, depth, scanScope);
       corpusCache.set(depth, cached);
     }
     return cached;
@@ -299,12 +341,16 @@ export function scanTriggeredLoreAdvanced(params: {
     if (matchedKeys.length === 0) continue;
     if (!evaluateSelectiveLogic(entry, corpus)) continue;
 
+    const directInputHit =
+      Boolean(lastUserInput.trim()) && findMatchedPrimaryKeys(entry, lastUserInput).length > 0;
+
     const match: TriggeredLoreMatch = {
       key: item.key,
       source: item.source,
       entry,
       matchedKeys,
       recursionDepth: 0,
+      directInputHit,
     };
     triggeredKeySet.add(item.key);
     pass0Matches.push(match);
@@ -340,6 +386,7 @@ export function scanTriggeredLoreAdvanced(params: {
         entry,
         matchedKeys,
         recursionDepth: recDepth,
+        directInputHit: false,
       };
       triggeredKeySet.add(item.key);
       currentPassMatches.push(match);
@@ -357,6 +404,92 @@ export function scanTriggeredLoreAdvanced(params: {
   return allMatches;
 }
 
+/**
+ * Budget-enforced worldbook trigger scanner:
+ * Prioritizes Pass-0 direct user-input hits > Pass-0 history hits > Recursion passes
+ * (then `entry.order` ascending). Entries overflowing per-turn or per-arc token budgets
+ * are deferred into compact 1-line `rp_search_lore` hints instead of flooding context.
+ */
+export function scanTriggeredLoreWithBudget(params: {
+  allEntries: AnnotatedLoreEntry[];
+  lastUserInput: string;
+  recentTurns: StoryTurn[];
+  alreadyInjectedKeys: Set<string>;
+  defaultScanDepth?: number;
+  maxRecursion?: number;
+  scanScope?: LoreScanScope;
+  /** 0 or undefined = unlimited */
+  maxTokensPerTurn?: number;
+  /** 0 or undefined = unlimited */
+  maxTokensPerArc?: number;
+  alreadyUsedArcTokens?: number;
+}): BudgetedLoreScanResult {
+  const rawMatches = scanTriggeredLoreAdvanced(params);
+  if (rawMatches.length === 0) {
+    return { admitted: [], deferred: [], admittedTokens: 0 };
+  }
+
+  const turnCap =
+    typeof params.maxTokensPerTurn === 'number' && params.maxTokensPerTurn > 0
+      ? Math.floor(params.maxTokensPerTurn)
+      : Infinity;
+  const arcCap =
+    typeof params.maxTokensPerArc === 'number' && params.maxTokensPerArc > 0
+      ? Math.floor(params.maxTokensPerArc)
+      : Infinity;
+  const usedArc = Math.max(0, Math.floor(params.alreadyUsedArcTokens ?? 0));
+
+  if (!Number.isFinite(turnCap) && !Number.isFinite(arcCap)) {
+    const totalTokens = rawMatches.reduce(
+      (sum, m) => sum + estimateTextTokens(`### ${m.entry.comment}\n${m.entry.content}`),
+      0,
+    );
+    return { admitted: rawMatches, deferred: [], admittedTokens: totalTokens };
+  }
+
+  const remainingArc = Math.max(0, arcCap - usedArc);
+  const effectiveCap = Math.min(turnCap, remainingArc);
+
+  // Rank candidates by priority tier:
+  // tier 0: Pass 0 direct input hit
+  // tier 1: Pass 0 history hit
+  // tier 2+: Recursion depth
+  const rankTier = (m: TriggeredLoreMatch): number =>
+    m.recursionDepth === 0 ? (m.directInputHit ? 0 : 1) : 1 + m.recursionDepth;
+
+  const prioritized = [...rawMatches].sort(
+    (a, b) =>
+      rankTier(a) - rankTier(b) ||
+      a.entry.order - b.entry.order ||
+      a.recursionDepth - b.recursionDepth,
+  );
+
+  const admitted: TriggeredLoreMatch[] = [];
+  const deferred: LoreBudgetDeferredItem[] = [];
+  let admittedTokens = 0;
+
+  for (const m of prioritized) {
+    const est = Math.max(1, estimateTextTokens(`### ${m.entry.comment}\n${m.entry.content}`));
+    if (admittedTokens + est <= effectiveCap) {
+      admitted.push(m);
+      admittedTokens += est;
+    } else {
+      deferred.push({
+        key: m.key,
+        comment: m.entry.comment || m.key,
+        source: m.source,
+        estimatedTokens: est,
+        matchedKeys: m.matchedKeys,
+        recursionDepth: m.recursionDepth,
+      });
+    }
+  }
+
+  // Restore canonical entry.order ascending for admitted entries
+  admitted.sort((a, b) => a.entry.order - b.entry.order || a.recursionDepth - b.recursionDepth);
+  return { admitted, deferred, admittedTokens };
+}
+
 function summarizeLoreContent(content: string, maxLen = 46): string {
   const oneLine = String(content || '')
     .replace(/#+\s*/g, '')
@@ -365,6 +498,82 @@ function summarizeLoreContent(content: string, maxLen = 46): string {
   if (!oneLine) return '';
   if (oneLine.length <= maxLen) return oneLine;
   return oneLine.slice(0, Math.max(1, maxLen - 1)) + '…';
+}
+
+/**
+ * Detect whether the mounted constant entries already include a hand-crafted
+ * Worldbook TOC / Layer-2 navigation map (e.g. referencing `rp_search_lore` with
+ * many bulleted index lines), so auto-TOC does not duplicate it.
+ */
+export function hasHandcraftedLoreToc(constantEntries: AnnotatedLoreEntry[]): boolean {
+  for (const item of constantEntries) {
+    const text = `${item.entry.comment || ''}\n${item.entry.content || ''}`;
+    if (text.length < 600) continue;
+    const mentionsTool = text.includes('rp_search_lore');
+    const mentionsIndex = /(目录|索引|导航|TOC|Index)/i.test(text);
+    const bulletLines = text.split('\n').filter((l) => /^\s*[-*]\s+/.test(l)).length;
+    if (mentionsTool && mentionsIndex && bulletLines >= 6) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Build a compact static Worldbook Table-of-Contents (TOC) for non-constant, non-pinned
+ * enabled entries so the model always knows what lore exists and can fetch details via
+ * `rp_search_lore` without paying constant-entry token overhead.
+ */
+export function buildWorldbookToc(
+  allEntries: AnnotatedLoreEntry[],
+  opts?: {
+    excludeKeys?: Set<string>;
+    maxChars?: number;
+  },
+): { text: string; listedCount: number; totalDynamicCount: number } {
+  const excluded = opts?.excludeKeys ?? new Set<string>();
+  const maxChars = Math.max(400, opts?.maxChars ?? 4200);
+  const dynamicEntries = allEntries.filter(
+    (item) => item.entry.enabled && !item.entry.constant && !excluded.has(item.key),
+  );
+  if (dynamicEntries.length === 0) {
+    return { text: '', listedCount: 0, totalDynamicCount: 0 };
+  }
+
+  const header = [
+    `## 世界书动态词条目录索引（Worldbook TOC · 共 ${dynamicEntries.length} 条可按需检索）`,
+    '> 涉及下列词条的具体设定且当前上下文未展开全文时，鼓励落笔前调用 `rp_search_lore({ query })` 或 `rp_search_lore({ mode: "entry", entryKeys: [...] })` 查阅：',
+  ].join('\n');
+
+  const lines: string[] = [header];
+  let used = header.length;
+  let listed = 0;
+
+  for (const item of dynamicEntries) {
+    const keysPreview = item.entry.keys.slice(0, 4).join('/');
+    const estK = (estimateTextTokens(item.entry.content) / 1000).toFixed(1);
+    const line = `- \`${item.key}\` **${item.entry.comment || item.entry.uid}**${
+      keysPreview ? `（${keysPreview}）` : ''
+    } [${estK}k tok]`;
+
+    const reserveFooter = 90;
+    if (used + 1 + line.length + reserveFooter > maxChars && listed > 0) {
+      const remaining = dynamicEntries.length - listed;
+      lines.push(
+        `- _…其余 ${remaining} 条已省略，调用 \`rp_search_lore({ mode: "toc", offset: ${listed} })\` 可分页浏览。_`,
+      );
+      break;
+    }
+    lines.push(line);
+    used += 1 + line.length;
+    listed += 1;
+  }
+
+  return {
+    text: lines.join('\n'),
+    listedCount: listed,
+    totalDynamicCount: dynamicEntries.length,
+  };
 }
 
 function sliceAroundBestQueryWindow(
@@ -456,10 +665,7 @@ export function searchLoreEntriesHybrid(
   const offset = Math.max(0, Math.floor(opts.offset ?? 0));
   const charOffset = Math.max(0, Math.floor(opts.charOffset ?? 0));
   const summaryOnly = Boolean(opts.summaryOnly);
-  const maxChars = Math.max(
-    240,
-    Math.min(MAX_SAFE_MCP_RECALL_CHARS, Math.floor(opts.maxChars ?? MAX_SAFE_MCP_RECALL_CHARS)),
-  );
+  const maxChars = Math.max(240, Math.min(MAX_SAFE_MCP_RECALL_CHARS, Math.floor(opts.maxChars ?? MAX_SAFE_MCP_RECALL_CHARS)));
 
   // Mode 1: Direct single- or batch-entry reader with intra-entry charOffset continuation
   if (mode === 'entry') {
@@ -545,6 +751,7 @@ export function searchLoreEntriesHybrid(
     const overflowKeys: string[] = [];
     let used = 0;
 
+    // Fair per-entry soft budget when reading multiple long entries together
     const softPerEntry = Math.max(
       360,
       Math.floor((effectiveBudget - sep.length * (resolved.length - 1)) / resolved.length),
@@ -564,9 +771,7 @@ export function searchLoreEntriesHybrid(
       const fullBlock = `${header}${body}`;
       const remainingEntries = resolved.length - i;
       const fairLimit =
-        remainingEntries === 1
-          ? remainTotal
-          : Math.min(remainTotal, Math.max(softPerEntry, Math.floor(remainTotal / remainingEntries)));
+        remainingEntries === 1 ? remainTotal : Math.min(remainTotal, Math.max(softPerEntry, Math.floor(remainTotal / remainingEntries)));
 
       if (fullBlock.length <= fairLimit) {
         blocks.push(fullBlock);
@@ -656,7 +861,7 @@ export function searchLoreEntriesHybrid(
 
     for (const item of slice) {
       const kind = item.entry.constant ? '常驻' : '触发';
-      const estK = (estimateLoreTextTokens(item.entry.content) / 1000).toFixed(1);
+      const estK = (estimateTextTokens(item.entry.content) / 1000).toFixed(1);
       const keysStr = item.entry.keys.slice(0, 3).join('/');
       const brief = summarizeLoreContent(item.entry.content, 48);
       const line = `- \`${item.key}\` **${item.entry.comment || item.entry.uid}** [${kind} · ${estK}k tok${keysStr ? ` · ${keysStr}` : ''}] — ${brief}`;
@@ -765,6 +970,7 @@ export function searchLoreEntriesHybrid(
 
   scored.sort((a, b) => b.score - a.score || a.item.entry.order - b.item.entry.order);
   if (scored.length === 0) {
+    // Never leave the agent with a dead-end empty response: surface fuzzy character-overlap candidates or TOC preview
     const qChars = Array.from(new Set(queryLower.replace(/\s+/g, '').split('').filter((ch) => ch.trim())));
     const fuzzy = allEntries
       .map((item) => {
@@ -812,7 +1018,7 @@ export function searchLoreEntriesHybrid(
     const e = item.entry;
     let formatted: string;
     if (summaryOnly) {
-      const estK = (estimateLoreTextTokens(e.content) / 1000).toFixed(1);
+      const estK = (estimateTextTokens(e.content) / 1000).toFixed(1);
       formatted = `- \`${item.key}\` **${e.comment || e.uid}** (score=${score.toFixed(1)}, ${estK}k tok, keys: ${e.keys.slice(0, 4).join('/') || '常驻'}): ${summarizeLoreContent(e.content, 100)}`;
     } else {
       const header = `### ${e.comment || e.uid} [\`${item.key}\` | keys: ${e.keys.join(', ') || '常驻'}]\n`;

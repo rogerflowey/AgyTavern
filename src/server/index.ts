@@ -562,6 +562,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
                   description:
                     'Set true (with a stable `key`) to persist this panel across subsequent turns on this branch and enable incremental `panelPatches`.',
                 },
+                priority: {
+                  type: 'string',
+                  enum: ['core', 'normal', 'low'],
+                  description:
+                    'Optional rehydration priority ("core" ledgers like canon/character/inventory/threads are protected first after /compact).',
+                },
               },
             },
           },
@@ -577,6 +583,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
                 title: { type: 'string', description: 'Optional updated panel title (or initial title if creating new).' },
                 collapsible: { type: 'boolean' },
                 defaultCollapsed: { type: 'boolean' },
+                priority: { type: 'string', enum: ['core', 'normal', 'low'] },
                 remove: { type: 'boolean', description: 'Set true to remove and stop persisting this panel.' },
                 content: { type: 'string', description: 'Optional full-content replacement shorthand.' },
                 upsertSections: {
@@ -1188,6 +1195,9 @@ async function handleTool(req: CallToolRequest) {
                 collapsible: p.collapsible !== false,
                 defaultCollapsed: Boolean(p.defaultCollapsed),
                 ...(typeof p.persist === 'boolean' ? { persist: p.persist } : {}),
+                ...(p.priority === 'core' || p.priority === 'normal' || p.priority === 'low'
+                  ? { priority: p.priority as 'core' | 'normal' | 'low' }
+                  : {}),
               }))
               .filter((p) => p.title && p.content)
           : [];
@@ -1419,6 +1429,10 @@ async function handleTool(req: CallToolRequest) {
                   : {}),
               }
             : undefined;
+        const lastTurnLoreKeys =
+          !codex && Array.isArray(convHookMeta?.lastTurnTriggeredLoreKeys)
+            ? convHookMeta.lastTurnTriggeredLoreKeys.filter((k) => typeof k === 'string' && k.trim())
+            : [];
 
         const turn = store.appendTurn(
           camp.id,
@@ -1433,6 +1447,7 @@ async function handleTool(req: CallToolRequest) {
             ...(Object.keys(processed.draft.tags).length > 0 ? { tags: processed.draft.tags } : {}),
             ...(processed.draft.panels.length > 0 ? { panels: processed.draft.panels } : {}),
             ...(parsedCgCue ? { cgCue: parsedCgCue } : {}),
+            ...(lastTurnLoreKeys.length > 0 ? { triggeredLoreKeys: lastTurnLoreKeys } : {}),
             branchId: branch.id,
             ...(parentTurnId ? { parentTurnId } : {}),
             ...(branch.conversationId ? { conversationId: branch.conversationId } : {}),
@@ -1775,9 +1790,10 @@ async function handleTool(req: CallToolRequest) {
       }
 
       case 'rp_search_lore': {
-        const { campaign: camp } = codex ?? (editorHost
+        const resolved = codex ?? (editorHost
           ? resolveCampaignOrThrowForApp(args)
           : resolveBranchForModelTool(args, routingTicket));
+        const { campaign: camp } = resolved;
         const card = camp.cardId ? store.getCard(camp.cardId) : null;
         const wbs = camp.activeWorldbookIds
           .map((id) => store.getWorldbook(id))
@@ -1809,6 +1825,42 @@ async function handleTool(req: CallToolRequest) {
               ? Math.max(240, Math.min(MAX_SAFE_MCP_RECALL_CHARS, Math.floor(rawMaxChars)))
               : MAX_SAFE_MCP_RECALL_CHARS,
         });
+
+        // Record actively queried entries for `/compact` lore-used summary
+        if (!editorHost && !codex && res.matchedEntries && res.matchedEntries.length > 0) {
+          const convId =
+            ('conversationId' in resolved && typeof resolved.conversationId === 'string'
+              ? resolved.conversationId
+              : undefined) ||
+            ('branch' in resolved ? resolved.branch?.conversationId : undefined) ||
+            routingTicket?.conversationId;
+          if (convId) {
+            const convState = store.getConversationHookState(convId);
+            if (convState) {
+              const prevLog = Array.isArray(convState.queriedLoreLog)
+                ? [...convState.queriedLoreLog]
+                : [];
+              const seen = new Set(prevLog.map((x) => x.key));
+              let changed = false;
+              for (const m of res.matchedEntries) {
+                if (seen.has(m.key)) continue;
+                seen.add(m.key);
+                prevLog.push({
+                  key: m.key,
+                  comment: m.comment,
+                  source: m.source,
+                  turnNum: convState.turnCounter,
+                });
+                changed = true;
+              }
+              if (changed) {
+                convState.queriedLoreLog = prevLog.slice(-40);
+                store.saveConversationHookState(convId, convState);
+              }
+            }
+          }
+        }
+
         return { content: [{ type: 'text', text: res.formattedText }] };
       }
 
@@ -2138,6 +2190,38 @@ async function handleTool(req: CallToolRequest) {
           ...(maxChars !== undefined ? { maxChars: Math.floor(maxChars) } : {}),
           ...(query !== undefined ? { query } : {}),
         });
+
+        // Record actively queried reference files for `/compact` index
+        if (!editorHost && !codex) {
+          try {
+            const convId =
+              routingTicket?.conversationId ||
+              store.getActiveTurnContext()?.conversationId;
+            if (convId) {
+              const convState = store.getConversationHookState(convId);
+              if (convState) {
+                const prevRefs = Array.isArray(convState.queriedReferencesLog)
+                  ? [...convState.queriedReferencesLog]
+                  : [];
+                const idx = prevRefs.findIndex((r) => r.relPath === relPath);
+                const rec = {
+                  relPath,
+                  ...(query?.trim() ? { query: query.trim().slice(0, 60) } : {}),
+                  turnNum: convState.turnCounter,
+                };
+                if (idx >= 0) {
+                  prevRefs[idx] = rec;
+                } else {
+                  prevRefs.push(rec);
+                }
+                convState.queriedReferencesLog = prevRefs.slice(-20);
+                store.saveConversationHookState(convId, convState);
+              }
+            }
+          } catch {
+            // non-fatal
+          }
+        }
 
         return {
           content: [{ type: 'text', text: result.previewText }],

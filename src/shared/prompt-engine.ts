@@ -4,18 +4,24 @@ import type {
   CharacterCardData,
   HandoffTailTurn,
   LorebookEntry,
+  LoreBudgetDeferredItem,
   OutputMode,
   PresetProfile,
+  QueriedLoreRecord,
+  QueriedReferenceRecord,
   RpMode,
   StoryTurn,
   TriggeredLoreRecord,
   WorldbookData,
 } from './types.js';
 import {
+  buildWorldbookToc,
   collectAllLoreEntriesAnnotated,
+  estimateTextTokens,
   evaluateSelectiveLogic,
+  hasHandcraftedLoreToc,
   matchesLoreKeyword,
-  scanTriggeredLoreAdvanced,
+  scanTriggeredLoreWithBudget,
 } from './lore-engine.js';
 import { CHECKPOINT_REHYDRATION_MARKER } from './telemetry.js';
 import {
@@ -40,7 +46,10 @@ export const SIX_DIM_ARCHIVE_TEMPLATE = [
   '仅保留尚未回收的悬念、矛盾点、外部变数与玩家要求留权的全局大开关；已揭晓的自动销项并归入年表。',
   '',
   '【分段剧情年表】（分层滚动）',
-  '早期压缩段浓缩为每段 100~150 字核心脉络，本次压缩追加 300~500 字具体事件链（只记硬事实、关键对话与因果转折，不写抽象套话；若在场景中途触发压缩，需原样保留当前未完动作与对话断点的精确状态）。',
+  '早期压缩段浓缩为每段 100~150 字核心脉络，本次压缩追加 300~500 字具体事件链（只记硬事实、关键对话与因果转折，不写抽象套话；重要节点尽量标注 `[#楼层号]` 路标；若在场景中途触发压缩，需原样保留当前未完动作与对话断点的精确状态）。',
+  '',
+  '【本段涉及/用到的设定条目与参考资料索引】（防吃书路标，供压缩后精准查回）',
+  '列出本段剧情实际涉及、触发或主动查阅过的关键非常驻世界书词条与参考资料：每条标注 `entryKey`（或参考文件路径/检索词）、准确全称与 1 句话剧情锚点（说明它在当前剧情中生效的规则、专名含义或关联线索），压缩后需要细节时即可直接精准查回。',
 ].join('\n');
 
 const VOLATILE_STATIC_MACROS_RE =
@@ -203,6 +212,161 @@ export function filterPromptVisibleCampaignVars(
   return out;
 }
 
+const DEFAULT_REHYDRATION_TAIL_TOKEN_BUDGET = 18000;
+const DEFAULT_REHYDRATION_FULL_TAIL_TURNS = 3;
+const AUTO_LORE_TOC_MIN_ENTRIES = 8;
+
+function formatTailTurnStatusAndTags(t: HandoffTailTurn): string[] {
+  const lines: string[] = [];
+  const statusBits: string[] = [];
+  if (t.status?.timeOfDay) statusBits.push(`时间：${t.status.timeOfDay}`);
+  if (t.status?.location) statusBits.push(`地点：${t.status.location}`);
+  if (t.status?.mood) statusBits.push(`情绪：${t.status.mood}`);
+  if (t.status?.outfit) statusBits.push(`衣着：${t.status.outfit}`);
+  if (t.status?.summary) statusBits.push(`概要：${t.status.summary}`);
+  if (statusBits.length > 0) {
+    lines.push(`- **状态**：${statusBits.join(' · ')}`);
+  }
+  if (t.tags && Object.keys(t.tags).length > 0) {
+    lines.push(
+      `- **标签**：${Object.entries(t.tags)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(' | ')}`,
+    );
+  }
+  return lines;
+}
+
+function formatFullTailTurn(t: HandoffTailTurn, userName: string): string {
+  const blocks = [
+    `### 第 #${t.floor} 楼（第 ${t.arc} 段 · ${t.mode === 'chat' ? 'OOC' : '剧场'}）`,
+    ...formatTailTurnStatusAndTags(t),
+  ];
+  if (t.userMessage) blocks.push(`**${userName}**：${t.userMessage}`);
+  if (t.game) blocks.push(`**正文**：\n${t.game}`);
+  if (t.comment?.trim()) blocks.push(`**备注**：${t.comment.trim()}`);
+  return blocks.join('\n');
+}
+
+function formatCompactTailTurn(t: HandoffTailTurn, userName: string): string {
+  const blocks = [
+    `### 第 #${t.floor} 楼（精简衔接 · 第 ${t.arc} 段 · ${t.mode === 'chat' ? 'OOC' : '剧场'}）`,
+    ...formatTailTurnStatusAndTags(t),
+  ];
+  if (t.userMessage) {
+    const cleanUser = t.userMessage.replace(/\s+/g, ' ').trim();
+    blocks.push(
+      `**${userName}**：${cleanUser.length > 180 ? `${cleanUser.slice(0, 179)}…` : cleanUser}`,
+    );
+  }
+  const gameTrimmed = (t.game || '').trim();
+  if (gameTrimmed) {
+    if (gameTrimmed.length <= 480) {
+      blocks.push(`**正文**：\n${gameTrimmed}`);
+    } else {
+      const head = gameTrimmed.slice(0, 210).trim();
+      const tail = gameTrimmed.slice(-220).trim();
+      blocks.push(`**正文摘录**：\n${head}\n……[中段略，共 ${gameTrimmed.length} 字；需完整原句请调 \`rp_recall_floors({ floors: [${t.floor}] })\`]……\n${tail}`);
+    }
+  }
+  if (t.comment?.trim()) {
+    const c = t.comment.replace(/\s+/g, ' ').trim();
+    blocks.push(`**备注**：${c.length > 120 ? `${c.slice(0, 119)}…` : c}`);
+  }
+  return blocks.join('\n');
+}
+
+/**
+ * Assemble tiered handoff tail turns within a token budget:
+ * - Tier 1 (newest `fullTailTurns` turns): 100% verbatim prose + status/tags/comment
+ * - Tier 2 (older tail turns up to `handoffTail.length`): compact continuity digest
+ * Always preserves at least the newest 1 turn verbatim so scene continuity never breaks.
+ */
+export function formatTieredHandoffTail(params: {
+  handoffTail: HandoffTailTurn[];
+  userName: string;
+  tokenBudget?: number;
+  fullTailTurns?: number;
+}): {
+  sectionText: string;
+  includedCount: number;
+  fullCount: number;
+  compactCount: number;
+  droppedCount: number;
+} {
+  const { handoffTail, userName } = params;
+  if (!handoffTail || handoffTail.length === 0) {
+    return { sectionText: '', includedCount: 0, fullCount: 0, compactCount: 0, droppedCount: 0 };
+  }
+
+  const budget =
+    params.tokenBudget === undefined
+      ? DEFAULT_REHYDRATION_TAIL_TOKEN_BUDGET
+      : params.tokenBudget <= 0
+        ? Infinity
+        : Math.floor(params.tokenBudget);
+  const fullTarget = Math.max(1, Math.floor(params.fullTailTurns ?? DEFAULT_REHYDRATION_FULL_TAIL_TURNS));
+
+  // Walk newest -> oldest, allocating Tier 1 verbatim first, then Tier 2 compact digests
+  const selectedRev: Array<{ text: string; tier: 'full' | 'compact' }> = [];
+  let usedTokens = 0;
+
+  for (let idx = handoffTail.length - 1; idx >= 0; idx--) {
+    const turn = handoffTail[idx];
+    const distanceFromNewest = handoffTail.length - 1 - idx;
+    const wantsFull = distanceFromNewest < fullTarget;
+
+    if (wantsFull) {
+      const fullText = formatFullTailTurn(turn, userName);
+      const fullTok = estimateTextTokens(fullText);
+      if (selectedRev.length === 0 || usedTokens + fullTok <= budget) {
+        selectedRev.push({ text: fullText, tier: 'full' });
+        usedTokens += fullTok;
+        continue;
+      }
+      // If a huge Tier-1 turn (other than newest #1) exceeds budget, gracefully degrade it to Tier 2 compact
+      const compactText = formatCompactTailTurn(turn, userName);
+      const compactTok = estimateTextTokens(compactText);
+      if (usedTokens + compactTok <= budget) {
+        selectedRev.push({ text: compactText, tier: 'compact' });
+        usedTokens += compactTok;
+        continue;
+      }
+      break;
+    }
+
+    const compactText = formatCompactTailTurn(turn, userName);
+    const compactTok = estimateTextTokens(compactText);
+    if (usedTokens + compactTok <= budget) {
+      selectedRev.push({ text: compactText, tier: 'compact' });
+      usedTokens += compactTok;
+    } else {
+      break;
+    }
+  }
+
+  selectedRev.reverse();
+  const fullCount = selectedRev.filter((x) => x.tier === 'full').length;
+  const compactCount = selectedRev.filter((x) => x.tier === 'compact').length;
+  const droppedCount = handoffTail.length - selectedRev.length;
+
+  const headingNote =
+    compactCount > 0 || droppedCount > 0
+      ? `最近 ${selectedRev.length} 轮（最新 ${fullCount} 轮完整原文${
+          compactCount > 0 ? ` + 前 ${compactCount} 轮精简衔接` : ''
+        }${droppedCount > 0 ? `，更早 ${droppedCount} 轮由分幕年表/摘要承接` : ''}）`
+      : `最近 ${selectedRev.length} 轮，请无缝续写语感与当前场景状态`;
+
+  const body = selectedRev.map((x) => x.text).join('\n\n---\n\n');
+  return {
+    sectionText: `## 上次压缩保留的尾部原文衔接（${headingNote}）\n${body}`,
+    includedCount: selectedRev.length,
+    fullCount,
+    compactCount,
+    droppedCount,
+  };
+}
+
 export function buildSessionStartSections(params: {
   host?: 'agy' | 'codex';
   campaign: CampaignMeta;
@@ -220,6 +384,7 @@ export function buildSessionStartSections(params: {
   sections: string[];
   constantKeys: string[];
   constantRecords: TriggeredLoreRecord[];
+  tailStats?: { includedCount: number; fullCount: number; compactCount: number; droppedCount: number };
 } {
   const {
     campaign,
@@ -339,6 +504,24 @@ export function buildSessionStartSections(params: {
     );
   }
 
+  // Static Worldbook TOC for non-constant entries (auto-enabled on large worldbooks >= 8 dynamic entries
+  // unless a hand-crafted constant TOC/navigation entry already exists)
+  const dynamicCandidateCount = allLore.filter(
+    (x) => x.entry.enabled && !x.entry.constant,
+  ).length;
+  const hasManualToc = hasHandcraftedLoreToc(constantEntries);
+  const shouldInjectToc =
+    campaign.injectLoreToc === true ||
+    (campaign.injectLoreToc !== false &&
+      !hasManualToc &&
+      dynamicCandidateCount >= AUTO_LORE_TOC_MIN_ENTRIES);
+  if (shouldInjectToc) {
+    const toc = buildWorldbookToc(allLore);
+    if (toc.text) {
+      sections.push(sub(toc.text));
+    }
+  }
+
   if (archiveMarkdown.trim()) {
     sections.push(
       `## 活态导演压缩档案（截至第 ${Math.max(1, effectiveCompactions || effectiveArc - 1)} 次压缩归档）\n` +
@@ -383,19 +566,26 @@ export function buildSessionStartSections(params: {
     );
   }
 
-  // Handoff tail turns from previous compacted segment (preserves exact prose cadence!)
+  // Handoff tail turns from previous compacted segment (tiered: Tier 1 verbatim + Tier 2 compact within token budget)
+  let tailStats:
+    | { includedCount: number; fullCount: number; compactCount: number; droppedCount: number }
+    | undefined;
   if (handoffTail.length > 0) {
-    const tailText = handoffTail
-      .map((t) => {
-        const blocks = [`### 第 #${t.floor} 楼（第 ${t.arc} 段 · ${t.mode === 'chat' ? 'OOC' : '剧场'}）`];
-        if (t.userMessage) blocks.push(`**${vars.user}**：${t.userMessage}`);
-        if (t.game) blocks.push(`**正文**：\n${t.game}`);
-        return blocks.join('\n');
-      })
-      .join('\n\n---\n\n');
-    sections.push(
-      `## 上次压缩保留的尾部原文衔接（最近 ${handoffTail.length} 轮，请无缝续写语感与当前场景状态）\n${tailText}`,
-    );
+    const tiered = formatTieredHandoffTail({
+      handoffTail,
+      userName: vars.user,
+      tokenBudget: campaign.rehydrationTailTokenBudget,
+      fullTailTurns: campaign.rehydrationFullTailTurns,
+    });
+    if (tiered.sectionText) {
+      sections.push(tiered.sectionText);
+      tailStats = {
+        includedCount: tiered.includedCount,
+        fullCount: tiered.fullCount,
+        compactCount: tiered.compactCount,
+        droppedCount: tiered.droppedCount,
+      };
+    }
   }
 
   // Static post-history instructions & preset `tail` modules are injected ONCE at the very end
@@ -436,6 +626,7 @@ export function buildSessionStartSections(params: {
     sections,
     constantKeys: constantEntries.map((x) => x.key),
     constantRecords,
+    ...(tailStats ? { tailStats } : {}),
   };
 }
 
@@ -465,7 +656,7 @@ export function buildSessionStartBundle(params: {
     chunks: splitIntoHookChunks(fullText),
     constantKeys,
     constantRecords,
-    estimatedStaticTokens: Math.round(fullText.length * 0.68),
+    estimatedStaticTokens: estimateTextTokens(fullText),
   };
 }
 
@@ -482,6 +673,7 @@ export function buildPreInvocationTail(params: {
   lastUserInput: string;
   recentTurns: StoryTurn[];
   alreadyInjectedKeys: Set<string>;
+  alreadyUsedLoreArcTokens?: number;
   estimatedArcTokens: number;
   extraPreBlocks?: string[];
   turnNum?: number;
@@ -500,6 +692,8 @@ export function buildPreInvocationTail(params: {
   text: string;
   newlyTriggeredKeys: string[];
   newlyTriggeredRecords: TriggeredLoreRecord[];
+  deferredLore: LoreBudgetDeferredItem[];
+  admittedLoreTokens: number;
 } {
   const {
     campaign,
@@ -509,6 +703,7 @@ export function buildPreInvocationTail(params: {
     lastUserInput,
     recentTurns,
     alreadyInjectedKeys,
+    alreadyUsedLoreArcTokens = 0,
     estimatedArcTokens,
     extraPreBlocks,
     effectiveMode = campaign.mode,
@@ -527,16 +722,35 @@ export function buildPreInvocationTail(params: {
   const sub = (s: string) => substituteBasicMacros(s, vars);
 
   const allLore = collectAllLoreEntriesAnnotated(card, worldbooks);
-  const triggered = skipLoreScan
-    ? []
-    : scanTriggeredLoreAdvanced({
+  const loreInjectionMode = campaign.loreInjectionMode ?? 'auto';
+  const isPointerMode = loreInjectionMode === 'pointer';
+
+  const loreScan = skipLoreScan
+    ? { admitted: [], deferred: [], admittedTokens: 0 }
+    : scanTriggeredLoreWithBudget({
         allEntries: allLore,
         lastUserInput,
         recentTurns,
         alreadyInjectedKeys,
         defaultScanDepth: campaign.loreScanDepth ?? 3,
-        maxRecursion: campaign.loreMaxRecursion ?? 2,
+        maxRecursion: isPointerMode ? Math.min(1, campaign.loreMaxRecursion ?? 1) : (campaign.loreMaxRecursion ?? 2),
+        scanScope: campaign.loreScanScope ?? 'full',
+        maxTokensPerTurn: isPointerMode ? 0 : campaign.loreMaxTokensPerTurn,
+        maxTokensPerArc: isPointerMode ? 0 : campaign.loreMaxTokensPerArc,
+        alreadyUsedArcTokens: alreadyUsedLoreArcTokens,
       });
+
+  const triggered = isPointerMode ? [] : loreScan.admitted;
+  const deferredItems: LoreBudgetDeferredItem[] = isPointerMode
+    ? loreScan.admitted.map((m) => ({
+        key: m.key,
+        comment: m.entry.comment || m.key,
+        source: m.source,
+        estimatedTokens: Math.max(1, estimateTextTokens(`### ${m.entry.comment}\n${m.entry.content}`)),
+        matchedKeys: m.matchedKeys,
+        recursionDepth: m.recursionDepth,
+      }))
+    : loreScan.deferred;
 
   const parts: string[] = [];
 
@@ -545,6 +759,19 @@ export function buildPreInvocationTail(params: {
       '[本轮动态触发的世界书词条]\n' +
         triggered.map((x) => `### ${x.entry.comment}\n${sub(x.entry.content)}`).join('\n\n'),
     );
+  }
+
+  if (deferredItems.length > 0) {
+    const shownDeferred = deferredItems.slice(0, 8);
+    const deferredLines = shownDeferred.map((d) => {
+      const estK = (d.estimatedTokens / 1000).toFixed(1);
+      const kw = d.matchedKeys.length > 0 ? ` · 命中：${d.matchedKeys.slice(0, 3).join('/')}` : '';
+      return `- \`${d.key}\` **${d.comment}**（约 ${estK}k tok${kw}）`;
+    });
+    const heading = isPointerMode
+      ? '[本轮相关世界书线索（未展开 · 鼓励按需查阅）] 如正文涉及以下设定的具体专名、机制或细节，建议落笔前静默调 `rp_search_lore({ mode: "entry", entryKeys: [...] })` 批量读取（无需勉强每轮都查）：'
+      : '[以下相关世界书因 Token 预算暂未展开；如本轮需要细节，建议落笔前调 `rp_search_lore({ mode: "entry", entryKeys: [...] })` 查阅]';
+    parts.push(`${heading}\n${deferredLines.join('\n')}`);
   }
 
   if (campaign.authorsNote?.trim() && effectiveMode === 'theater') {
@@ -600,6 +827,11 @@ export function buildPreInvocationTail(params: {
     ruleLines.push(
       `[上下文提示] 当前会话估算上下文已达 ~${Math.round(estimatedArcTokens / 1000)}k tokens（超过建议阈值 ${campaign.warnTokenK || 300}k），本轮正常完成后可在末尾简短提醒用户从 \`/\` 菜单发送 \`/compact\` 进行原位压缩。`,
     );
+    if (estimatedArcTokens >= warnThreshold * 1.15) {
+      ruleLines.push(
+        `[自动压缩保底提示] 当前已接近高水位；若触发自动压缩，摘要务必按 RP 活态导演档案保留近期未归档楼层的因果转折、角色信息差边界、道具/契约状态、当前场景断点、精确 [#楼层号] 以及本段涉及/用到的非常驻世界书或参考资料条目（附 entryKey/路径与 1 句锚点），勿重复静态角色卡与预设。`,
+      );
+    }
   }
 
   parts.push(ruleLines.join('\n'));
@@ -619,6 +851,8 @@ export function buildPreInvocationTail(params: {
     text: parts.join('\n\n'),
     newlyTriggeredKeys: triggered.map((x) => x.key),
     newlyTriggeredRecords,
+    deferredLore: deferredItems,
+    admittedLoreTokens: isPointerMode ? 0 : loreScan.admittedTokens,
   };
 }
 
@@ -652,14 +886,30 @@ export function buildNativeCompactionPreGuide(params: {
   arcTurns: StoryTurn[];
   branch?: CampaignBranch | null;
   userExtraInstructions?: string;
+  recentOocExcerpts?: Array<{ userMessage: string; assistantReply: string }>;
+  activeDynamicLore?: TriggeredLoreRecord[];
+  queriedLore?: QueriedLoreRecord[];
+  queriedReferences?: QueriedReferenceRecord[];
 }): string {
-  const { campaign, card, preset, arcTurns, branch, userExtraInstructions } = params;
+  const {
+    campaign,
+    card,
+    preset,
+    arcTurns,
+    branch,
+    userExtraInstructions,
+    recentOocExcerpts,
+    activeDynamicLore,
+    queriedLore,
+    queriedReferences,
+  } = params;
   const vars = {
     user: campaign.userName || 'User',
     char: card?.name || campaign.name || 'Character',
   };
   const sub = (s: string) => substituteBasicMacros(s, vars);
   const keepTail = Math.max(1, campaign.keepTailTurns || 5);
+  const fullTail = Math.min(keepTail, Math.max(1, campaign.rehydrationFullTailTurns ?? DEFAULT_REHYDRATION_FULL_TAIL_TURNS));
   const effectiveArc = branch?.arcNumber ?? campaign.arcNumber;
 
   const templateBody = sub(
@@ -671,13 +921,74 @@ export function buildNativeCompactionPreGuide(params: {
     `本会话是长篇互动叙事与角色扮演剧目（剧目：${campaign.name} | 第 ${effectiveArc} 段 | 角色：${vars.char} | 玩家：${vars.user}），**并非软件工程或代码开发任务**。`,
     '',
     '### 压缩策略与省字原则',
-    `1. **不要浪费篇幅重复静态设定**：压缩完成后，AgyTavern 会在下一轮自动原样重注完整的角色卡、预设写作/输出规范、常驻世界书、当前持久化变量与最近 ${keepTail} 轮完整正文原文。因此请把几乎全部摘要预算留给**动态剧情硬事实、OOC 共识、最新状态快照、道具契约、角色信息差边界与未决伏笔**。`,
-    '2. **严禁抽象稀释**：把系统要求的摘要栏目直接用来承接下方 6 维导演档案内容（例如：世界观增量/OOC 共识/Taste 雷点写入 Commitments & Constraints；精确 `[#楼层]` 事件年表与道具契约写入 Progress；角色表里动机与信息差边界写入 Key Findings & Decisions；当前场景断点、穿戴/身体与生效机制快照写入 Active Context；未决伏笔与下一步衔接点写入 Next Steps）。',
-    '3. **保留精确楼层坐标**：关键事件尽量附带 `[#楼层号]` 坐标，方便后续随时用 `rp_recall_floors` 回查原句。',
+    `1. **定位为「高密度态势简报 + 精确检索路标」**：压缩完成后，AgyTavern 会在下一轮自动原样重注完整的角色卡、预设写作/输出规范、常驻世界书、世界书目录、持久化状态面板与最近 ${keepTail} 轮分级衔接（含最新 ${fullTail} 轮完整原文）。因此请把摘要预算集中在**最新未归档楼层的动态剧情因果、角色表里动机与信息差边界、道具契约变更、当前场景断点，以及本段实际涉及的设定条目路标**。`,
+    '2. **严禁抽象稀释**：把系统要求的摘要栏目直接用来承接下方 RP 导演档案内容（例如：世界观增量/OOC 共识/Taste 雷点写入 Commitments & Constraints；精确 `[#楼层]` 事件年表与道具契约写入 Progress；角色表里动机、信息差边界与「本段涉及/用到的设定条目索引」写入 Key Findings & Decisions；当前场景断点、穿戴/身体与生效机制快照写入 Active Context；未决伏笔与下一步衔接点写入 Next Steps）。',
+    '3. **保留精确检索路标**：关键事件附带 `[#楼层号]`，关键非常驻设定/资料附带 `entryKey`（或参考文件路径）与 1 句话准确锚点，方便压缩后随时按需调 `rp_recall_floors` / `rp_search_lore` / `rp_read_reference` 精确查回，无需硬背长文。',
     '',
     '### 必保内容清单（RP 压缩模板）',
     templateBody,
   ];
+
+  if (recentOocExcerpts && recentOocExcerpts.length > 0) {
+    lines.push(
+      '',
+      '### 💬 本段 /ooc 讨论备忘（请把其中已达成的长期设定/方向共识写入 Commitments & Constraints）',
+    );
+    for (const ex of recentOocExcerpts.slice(-8)) {
+      const u = ex.userMessage.replace(/\s+/g, ' ').trim().slice(0, 120);
+      const a = ex.assistantReply.replace(/\s+/g, ' ').trim().slice(0, 120);
+      lines.push(`- 玩家：${u}${a ? ` → 导演：${a}` : ''}`);
+    }
+  }
+
+  const usedLoreByKey = new Map<
+    string,
+    { key: string; comment: string; source: string; origin: string[]; matchedKeys: string[] }
+  >();
+  for (const r of activeDynamicLore || []) {
+    if (r.constant) continue;
+    usedLoreByKey.set(r.key, {
+      key: r.key,
+      comment: r.comment,
+      source: r.source,
+      origin: ['自动触发'],
+      matchedKeys: [...(r.matchedKeys || [])],
+    });
+  }
+  for (const q of queriedLore || []) {
+    const prev = usedLoreByKey.get(q.key);
+    if (prev) {
+      if (!prev.origin.includes('主动查阅')) prev.origin.push('主动查阅');
+    } else {
+      usedLoreByKey.set(q.key, {
+        key: q.key,
+        comment: q.comment,
+        source: q.source,
+        origin: ['主动查阅'],
+        matchedKeys: [],
+      });
+    }
+  }
+  const usedLoreList = Array.from(usedLoreByKey.values());
+  const usedRefsList = (queriedReferences || []).filter((r) => r.relPath?.trim());
+
+  if (usedLoreList.length > 0 || usedRefsList.length > 0) {
+    lines.push(
+      '',
+      '### 📚 本段涉及/用到的非常驻世界书与参考资料（务必在摘要中提及相关条目！）',
+      '- 以下非常驻词条与参考资料在本段自动触发或被主动查阅过，压缩后不会自动重注全文；**请挑出与当前或后续剧情相关的条目，在摘要的「本段涉及/用到的设定条目与参考资料索引」中写明其 `entryKey`（或文件路径）、准确全称与 1 句话剧情锚点**，方便压缩后避免专名误记并在需要细节时一键查回：',
+      ...usedLoreList.slice(0, 20).map(
+        (r) =>
+          `  - \`${r.key}\` **${r.comment}**（${r.origin.join('+')} · 来源：${r.source}${
+            r.matchedKeys.length > 0 ? ` · 命中：${r.matchedKeys.slice(0, 3).join('/')}` : ''
+          }）`,
+      ),
+      ...usedRefsList.slice(0, 12).map(
+        (ref) =>
+          `  - 参考资料 \`${ref.relPath}\`${ref.query ? `（曾检索：${ref.query}）` : ''}`,
+      ),
+    );
+  }
 
   if (arcTurns.length > 0) {
     const firstFloor = arcTurns[0].floor;
@@ -739,7 +1050,6 @@ function truncateUtf8Bytes(text: string, maxBytes: number, suffix = ''): string 
   const budget = Math.max(0, maxBytes - suffixBytes);
   if (budget === 0) return suffix.slice(0, maxBytes);
 
-  // Binary search by code-point-safe JS string index so CJK characters and surrogate pairs are never split
   let lo = 0;
   let hi = text.length;
   while (lo < hi) {
@@ -760,15 +1070,6 @@ function truncateUtf8Bytes(text: string, maxBytes: number, suffix = ''): string 
   return `${clean.trimEnd()}${suffix}`;
 }
 
-function formatHandoffTailTurn(t: HandoffTailTurn, userName: string): string {
-  const blocks = [
-    `### 第 #${t.floor} 楼（第 ${t.arc} 段 · ${t.mode === 'chat' ? 'OOC' : '剧场'}）`,
-  ];
-  if (t.userMessage) blocks.push(`**${userName}**：${t.userMessage}`);
-  if (t.game) blocks.push(`**正文**：\n${t.game}`);
-  return blocks.join('\n');
-}
-
 function compactSectionsToByteBudget(sections: string[], maxTotalBytes: number): string[] {
   const sep = '\n\n---\n\n';
   const totalBytes = (arr: string[]) => Buffer.byteLength(arr.join(sep), 'utf8');
@@ -778,9 +1079,11 @@ function compactSectionsToByteBudget(sections: string[], maxTotalBytes: number):
   const notice =
     '\n\n…[为适配宿主 Hook 体积上限已精简此节，完整设定与前文可随时调用 `rp_search_lore` / `rp_recall_floors` 精确查证]';
 
-  // Shrink verbose sections in ascending importance order; never touch banner (idx 0) or compact contracts/HUD
+  // Shrink verbose sections in ascending importance order; never touch banner (idx 0) or OOC Canon / contracts
   const shrinkPriorities: Array<{ test: (s: string) => boolean; minBytes: number }> = [
     { test: (s) => s.startsWith('## 上次压缩保留的尾部原文衔接'), minBytes: 4000 },
+    { test: (s) => s.startsWith('## 世界书动态词条目录索引'), minBytes: 1200 },
+    { test: (s) => s.startsWith('## 不可变分幕年表'), minBytes: 1600 },
     { test: (s) => s.startsWith('## 常驻世界观设定'), minBytes: 3500 },
     { test: (s) => s.startsWith('## 常驻写作、人设与输出规范'), minBytes: 5000 },
     { test: (s) => s.startsWith('## 角色卡：'), minBytes: 5000 },
@@ -800,7 +1103,6 @@ function compactSectionsToByteBudget(sections: string[], maxTotalBytes: number):
     }
   }
 
-  // Last-resort trim of the largest non-banner sections if still above budget
   for (let pass = 0; pass < 6 && totalBytes(out) > maxTotalBytes; pass += 1) {
     const excess = totalBytes(out) - maxTotalBytes;
     let largestIdx = -1;
@@ -821,10 +1123,11 @@ function compactSectionsToByteBudget(sections: string[], maxTotalBytes: number):
 }
 
 /**
- * Build the static + recent-verbatim-tail rehydration sections injected ONCE right after
+ * Build the static + tiered-tail + living-memory rehydration sections injected ONCE right after
  * a native Antigravity CHECKPOINT (manual `/compact` or automatic compaction).
- * Restores full Character Card, Preset rules/modules, Constant Worldbook, live Campaign Vars,
- * and last N verbatim full turns so RP style, persona, and continuity never degrade.
+ * Restores full Character Card, Preset rules/modules, Constant + Pinned Worldbooks, Worldbook TOC,
+ * Locked OOC Canon, Immutable Episode Chronicle, live Campaign Vars + Persisted Panels,
+ * and budget-tiered recent tail turns so RP style, persona, and hard facts never degrade.
  */
 export function buildPostCheckpointRehydrationSections(params: {
   host?: 'agy' | 'codex';
@@ -849,12 +1152,14 @@ export function buildPostCheckpointRehydrationSections(params: {
   constantKeys: string[];
   constantRecords: TriggeredLoreRecord[];
   rehydratedTailCount: number;
+  fullTailCount: number;
+  compactTailCount: number;
   trimmedByBudget?: boolean;
 } {
   const keepTail = Math.max(0, params.campaign.keepTailTurns ?? 5);
   const excludeFloors = params.excludeTailFloors;
 
-  // Merge prior handoffTail + current branch arcTurns, keeping the latest N unique pre-checkpoint floors verbatim
+  // Merge prior handoffTail + current branch arcTurns, keeping the latest N unique pre-checkpoint floors with status/tags/comment
   const byFloor = new Map<number, HandoffTailTurn>();
   for (const t of params.handoffTail) {
     if (excludeFloors?.has(t.floor)) continue;
@@ -869,6 +1174,8 @@ export function buildPostCheckpointRehydrationSections(params: {
       userMessage: t.userMessage,
       game: t.game,
       comment: t.comment || undefined,
+      ...(t.status ? { status: t.status } : {}),
+      ...(t.tags && Object.keys(t.tags).length > 0 ? { tags: t.tags } : {}),
     });
   }
   const mergedTail =
@@ -884,19 +1191,29 @@ export function buildPostCheckpointRehydrationSections(params: {
   let effectiveTail = mergedTail;
   let trimmedByBudget = false;
 
-  const makeBanner = (tailCount: number, wasTrimmed: boolean) =>
-    [
+  const makeBanner = (
+    includedCount: number,
+    fullCount: number,
+    compactCount: number,
+    wasTrimmed: boolean,
+  ) => {
+    const tailSummaryText =
+      compactCount > 0
+        ? `最近 ${includedCount} 轮分级衔接（${fullCount} 轮完整原文 + ${compactCount} 轮精简衔接）`
+        : `最近 ${includedCount} 轮正文语感`;
+    return [
       CHECKPOINT_REHYDRATION_MARKER,
       params.host === 'codex'
         ? '以下为当前分支的完整设定与最近原文。结合先前共识和最新玩家要求衔接，保留 OOC 与剧场的区别。'
-        : `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。以下重新载入角色卡、预设规则、常驻世界书、当前持久化变量及最近 ${tailCount} 轮原文；请与上方 \`<CONTEXT_SUMMARY>\` 中的剧情摘要衔接并继续推进故事。${
+        : `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。以下为一次性原样重注的完整静态设定（角色卡、预设规范、常驻世界书、持久化状态面板）与${tailSummaryText}，请与上方 \`<CONTEXT_SUMMARY>\` 中的态势简报及已涉及设定条目索引无缝衔接。更早楼层原句、未展开世界书词条或已折叠面板均完整保存在磁盘，不确定细节时鼓励落笔前静默调 \`rp_search_lore\` / \`rp_recall_floors\` 查证。${
             wasTrimmed
-              ? '（注：为适配宿主 Hook 单次体积上限，本次重注已自动精简较早尾部原文或超长静态索引，更早楼层与设定可随时用 `rp_recall_floors` / `rp_search_lore` 精确回查。）'
+              ? '（注：为适配宿主 Hook 单次体积上限，本次重注已自动精简较早尾部原文或超长静态段落。）'
               : ''
           }`,
     ].join('\n');
+  };
 
-  if (maxTotalBytes !== undefined) {
+  if (maxTotalBytes !== undefined && mergedTail.length > 0) {
     const staticOnly = buildSessionStartSections({
       host: params.host,
       campaign: params.campaign,
@@ -909,36 +1226,33 @@ export function buildPostCheckpointRehydrationSections(params: {
       tasteAnchors: params.tasteAnchors,
       outputMode: params.outputMode,
       branch: params.branch,
-      includeOpeningGreeting: mergedTail.length === 0,
+      includeOpeningGreeting: false,
     });
-    const probeBanner = makeBanner(mergedTail.length, true);
+    const probeBanner = makeBanner(mergedTail.length, mergedTail.length, 0, true);
     const staticBytes = Buffer.byteLength(
       [probeBanner, ...staticOnly.sections].join('\n\n---\n\n'),
       'utf8',
     );
     const userName = params.campaign.userName || 'User';
-    if (mergedTail.length > 0) {
-      let remaining = maxTotalBytes - staticBytes - 260;
-      const keptRev: HandoffTailTurn[] = [];
-      for (let i = mergedTail.length - 1; i >= 0; i -= 1) {
-        const turnBytes = Buffer.byteLength(formatHandoffTailTurn(mergedTail[i], userName), 'utf8') + 12;
-        if (remaining >= turnBytes) {
-          keptRev.push(mergedTail[i]);
-          remaining -= turnBytes;
-        } else {
-          break;
-        }
+    let remaining = maxTotalBytes - staticBytes - 320;
+    const keptRev: HandoffTailTurn[] = [];
+    for (let i = mergedTail.length - 1; i >= 0; i -= 1) {
+      const turnBytes = Buffer.byteLength(formatFullTailTurn(mergedTail[i], userName), 'utf8') + 16;
+      if (remaining >= turnBytes || keptRev.length === 0 && remaining >= 1200) {
+        keptRev.push(mergedTail[i]);
+        remaining -= turnBytes;
+      } else {
+        break;
       }
-      effectiveTail = keptRev.reverse();
-      if (effectiveTail.length < mergedTail.length) {
-        trimmedByBudget = true;
-      }
+    }
+    effectiveTail = keptRev.reverse();
+    if (effectiveTail.length < mergedTail.length) {
+      trimmedByBudget = true;
     }
   }
 
   // Do NOT re-inject stale legacy archive.md here: the freshly generated native
-  // <CONTEXT_SUMMARY> already supersedes older segment archives and prevents
-  // outdated physical/scene snapshots from contradicting the latest state.
+  // <CONTEXT_SUMMARY> + deterministic Episode Chronicle + OOC Canon supersede legacy archive.md.
   const built = buildSessionStartSections({
     host: params.host,
     campaign: params.campaign,
@@ -951,15 +1265,22 @@ export function buildPostCheckpointRehydrationSections(params: {
     tasteAnchors: params.tasteAnchors,
     outputMode: params.outputMode,
     branch: params.branch,
-    includeOpeningGreeting: mergedTail.length === 0,
+    includeOpeningGreeting: effectiveTail.length === 0,
   });
 
-  let sections = [makeBanner(effectiveTail.length, trimmedByBudget), ...built.sections];
+  const includedCount = built.tailStats?.includedCount ?? effectiveTail.length;
+  const fullTailCount = built.tailStats?.fullCount ?? includedCount;
+  const compactTailCount = built.tailStats?.compactCount ?? 0;
+
+  let sections = [
+    makeBanner(includedCount, fullTailCount, compactTailCount, trimmedByBudget),
+    ...built.sections,
+  ];
   if (maxTotalBytes !== undefined) {
     const beforeBytes = Buffer.byteLength(sections.join('\n\n---\n\n'), 'utf8');
     if (beforeBytes > maxTotalBytes) {
       trimmedByBudget = true;
-      sections[0] = makeBanner(effectiveTail.length, true);
+      sections[0] = makeBanner(includedCount, fullTailCount, compactTailCount, true);
       sections = compactSectionsToByteBudget(sections, maxTotalBytes);
     }
   }
@@ -968,7 +1289,9 @@ export function buildPostCheckpointRehydrationSections(params: {
     sections,
     constantKeys: built.constantKeys,
     constantRecords: built.constantRecords,
-    rehydratedTailCount: effectiveTail.length,
+    rehydratedTailCount: includedCount,
+    fullTailCount,
+    compactTailCount,
     ...(trimmedByBudget ? { trimmedByBudget: true } : {}),
   };
 }

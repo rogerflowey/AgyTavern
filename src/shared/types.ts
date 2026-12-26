@@ -73,6 +73,34 @@ export interface CgSecrets {
 
 export type SelectiveLogic = 'and_any' | 'not_all' | 'not_any' | 'and_all';
 
+export type LoreScanScope = 'full' | 'focused';
+
+export type LoreInjectionMode = 'auto' | 'pointer';
+
+export type PanelPriority = 'core' | 'normal' | 'low';
+
+export interface QueriedLoreRecord {
+  key: string;
+  comment: string;
+  source: string;
+  turnNum?: number;
+}
+
+export interface QueriedReferenceRecord {
+  relPath: string;
+  query?: string;
+  turnNum?: number;
+}
+
+export interface LoreBudgetDeferredItem {
+  key: string;
+  comment: string;
+  source: string;
+  estimatedTokens: number;
+  matchedKeys: string[];
+  recursionDepth: number;
+}
+
 export type BuiltinThemeId = 'auto' | 'dark-ink' | 'warm-paper' | 'clean-light';
 
 export interface CustomCssBundle {
@@ -273,6 +301,8 @@ export interface StoryPanel {
   defaultCollapsed?: boolean;
   /** When true (requires `key`), persist in branch state and auto-inherit across subsequent turns */
   persist?: boolean;
+  /** Rehydration truncation priority: 'core' ledgers are protected first during post-compact rehydration */
+  priority?: PanelPriority;
 }
 
 export interface PanelPatch {
@@ -282,6 +312,8 @@ export interface PanelPatch {
   title?: string;
   collapsible?: boolean;
   defaultCollapsed?: boolean;
+  /** Optional priority override ('core' | 'normal' | 'low') */
+  priority?: PanelPriority;
   /** Set true to remove and stop persisting this panel from this turn onward */
   remove?: boolean;
   /** Full content replacement shorthand for an existing persisted panel */
@@ -304,6 +336,7 @@ export interface PersistedPanelRecord {
   content: string;
   collapsible: boolean;
   defaultCollapsed: boolean;
+  priority?: PanelPriority;
   updatedFloor?: number;
 }
 
@@ -379,6 +412,8 @@ export interface StoryTurn {
   cgCue?: TurnCgCue;
   /** Attached scene CG assets (stored on disk under data/campaigns/<id>/cg/; never inline base64) */
   cgAssets?: TurnCgAsset[];
+  /** Dynamic lore keys triggered during this floor (feeds compaction guidance) */
+  triggeredLoreKeys?: string[];
 }
 
 export interface HandoffTailTurn {
@@ -388,6 +423,8 @@ export interface HandoffTailTurn {
   userMessage: string;
   game: string;
   comment?: string;
+  status?: TurnStatusSnapshot;
+  tags?: Record<string, string>;
 }
 
 export type BranchKind = 'root' | 'compaction' | 'fork';
@@ -481,11 +518,25 @@ export interface CampaignMeta {
   mode: RpMode;
   arcNumber: number;
   keepTailTurns: number;
+  /** Max token budget for post-compaction tail rehydration (0 = unlimited legacy mode; default: 18000) */
+  rehydrationTailTokenBudget?: number;
+  /** Number of newest tail turns kept 100% verbatim in Tier 1 before older tail turns degrade to compact digests (default: 3) */
+  rehydrationFullTailTurns?: number;
   warnTokenK: number;
-  /** Default number of recent turns scanned for dynamic worldbook triggers (default: 3) */
+  /** Default number of recent turns scanned for dynamic worldbook triggers (default: 2) */
   loreScanDepth?: number;
-  /** Maximum worldbook recursion depth (0 = disabled, default: 2) */
+  /** How matched dynamic worldbook entries are surfaced: 'auto' injects full text within budget; 'pointer' emits compact 1-line hints encouraging on-demand rp_search_lore */
+  loreInjectionMode?: LoreInjectionMode;
+  /** Corpus scope for history turns during dynamic worldbook scans ('focused' avoids large-prose false triggers; default: 'focused' for new campaigns) */
+  loreScanScope?: LoreScanScope;
+  /** Maximum worldbook recursion depth (0 = disabled, default: 1) */
   loreMaxRecursion?: number;
+  /** Max dynamic worldbook tokens injected in a single turn (0 = unlimited; default: 8000) */
+  loreMaxTokensPerTurn?: number;
+  /** Max cumulative dynamic worldbook tokens per compaction cycle (0 = unlimited; default: 28000) */
+  loreMaxTokensPerArc?: number;
+  /** Inject a compact static Worldbook TOC index for non-constant entries (undefined = auto when dynamic entries exist and no hand-crafted constant index covers that worldbook) */
+  injectLoreToc?: boolean;
   /** Whether to inject campaign/global taste-anchors.md into SessionStart (default: true) */
   injectTasteAnchors?: boolean;
   createdAt: string;
@@ -581,7 +632,15 @@ export interface ConversationHookState {
   campaignId: string;
   arcNumber: number;
   injectedLoreUids: Record<string, number>;
+  /** Estimated dynamic lore tokens injected in the current compaction cycle (reset on CHECKPOINT) */
+  injectedLoreTokens?: number;
   triggeredLoreLog?: TriggeredLoreRecord[];
+  /** Keys triggered on the latest PreInvocation turn (so rp_commit_turn can stamp StoryTurn.triggeredLoreKeys) */
+  lastTurnTriggeredLoreKeys?: string[];
+  /** Worldbook entries actively looked up by the Agent via rp_search_lore during this compaction cycle */
+  queriedLoreLog?: QueriedLoreRecord[];
+  /** Reference docs actively looked up by the Agent via rp_read_reference during this compaction cycle */
+  queriedReferencesLog?: QueriedReferenceRecord[];
   turnCounter: number;
   lastInjectedAt: string;
   transcriptPath?: string;

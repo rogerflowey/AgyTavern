@@ -671,6 +671,9 @@ export async function runPreInvocation(
       arcTurns,
       branch,
       userExtraInstructions: (nativeCompactMatch[1] || '').trim(),
+      activeDynamicLore: convState.triggeredLoreLog || [],
+      queriedLore: convState.queriedLoreLog || [],
+      queriedReferences: convState.queriedReferencesLog || [],
     });
     const guideChunks = splitIntoHookChunks(guide);
     const injectSteps: HookInjectStep[] = guideChunks.map((chunk) => ({
@@ -687,12 +690,23 @@ export async function runPreInvocation(
 
   const handoffTail = store.getHandoffTail(campaign.id, branch.id);
   const archive = store.getArchive(campaign.id, branch.id);
+  const presetChars = (preset?.modules || [])
+    .filter((m) => m.enabled)
+    .reduce((sum, m) => sum + (m.content?.length || 0), 0);
+  const constantLoreChars = [
+    ...(card?.embeddedLorebook || []),
+    ...worldbooks.flatMap((w) => w.entries),
+  ]
+    .filter((e) => e.enabled && e.constant)
+    .reduce((sum, e) => sum + (e.content?.length || 0), 0);
   const staticChars =
     (card?.description.length || 0) +
     (card?.personality.length || 0) +
     (card?.scenario.length || 0) +
+    presetChars +
+    constantLoreChars +
     archive.length +
-    4000;
+    3000;
 
   // Automatic rollback on Revert / Fork (handles empty-vars floors AND uncommitted /r or rp_ext_call writes!):
   if (liveTelemetry) {
@@ -724,6 +738,10 @@ export async function runPreInvocation(
           (rec) => rec.turnNum === 0 || rec.turnNum < currentTurnNum,
         );
       }
+      if (typeof convState.injectedLoreTokens === 'number' && convState.injectedLoreTokens > 0) {
+        const survivingDynamic = Object.values(pruned).filter((t) => t > 0).length;
+        convState.injectedLoreTokens = survivingDynamic === 0 ? 0 : Math.floor(convState.injectedLoreTokens * 0.5);
+      }
       convState.turnCounter = Math.max(0, currentTurnNum - 1);
     }
   }
@@ -734,6 +752,8 @@ export async function runPreInvocation(
   // looping forever on the same oversized payload.
   const rehydrationSteps: HookInjectStep[] = [];
   let rehydratedTailCount = 0;
+  let rehydratedFullTailCount = 0;
+  let rehydratedCompactTailCount = 0;
   let rehydrationAttempt = 0;
   let rehydrationTrimmedByBudget = false;
   if (liveTelemetry?.needsCheckpointRehydration) {
@@ -800,12 +820,17 @@ export async function runPreInvocation(
       rehydrationSteps.push({ systemMessage: { systemMessage: chunk } });
     }
     rehydratedTailCount = rehydration.rehydratedTailCount;
+    rehydratedFullTailCount = rehydration.fullTailCount;
+    rehydratedCompactTailCount = rehydration.compactTailCount;
     rehydrationTrimmedByBudget = Boolean(rehydration.trimmedByBudget);
 
     const resetLoreUids: Record<string, number> = {};
     for (const k of rehydration.constantKeys) resetLoreUids[k] = 0;
     convState.injectedLoreUids = resetLoreUids;
     convState.triggeredLoreLog = rehydration.constantRecords;
+    convState.injectedLoreTokens = 0;
+    convState.queriedLoreLog = [];
+    convState.queriedReferencesLog = [];
   } else if (liveTelemetry) {
     delete convState.lastRehydrationAttemptCheckpointStep;
     delete convState.rehydrationAttemptCount;
@@ -1056,6 +1081,7 @@ export async function runPreInvocation(
     // completely on emergency retry fallback (attempt >= 3) to guarantee tiny hook stdout.
     recentTurns: isRehydrationTurn ? [] : arcTurns,
     alreadyInjectedKeys: alreadyInjected,
+    alreadyUsedLoreArcTokens: convState.injectedLoreTokens || 0,
     estimatedArcTokens: estimatedTokens,
     extraPreBlocks,
     turnNum: nextTurnNum,
@@ -1075,6 +1101,8 @@ export async function runPreInvocation(
   convState.lastInjectedAt = new Date().toISOString();
   convState.lastTurnExpectCommit = effectiveMode === 'theater' && !isSingleTurnOoc;
   convState.lastTurnWasOoc = effectiveMode === 'chat' || isSingleTurnOoc;
+  convState.lastTurnTriggeredLoreKeys = [...tail.newlyTriggeredKeys];
+  convState.injectedLoreTokens = (convState.injectedLoreTokens || 0) + (tail.admittedLoreTokens || 0);
   delete convState.pendingUserStepIndex;
   if (latestUserStepIndex !== undefined) {
     convState.lastHandledUserStepIndex = latestUserStepIndex;
@@ -1138,13 +1166,18 @@ export async function runPreInvocation(
   }
 
   if (rehydrationSteps.length > 0 && rehydrationAttempt < 3) {
+    const tailDesc =
+      rehydratedTailCount > 0
+        ? rehydratedCompactTailCount > 0
+          ? `与最近 ${rehydratedTailCount} 轮分级衔接（${rehydratedFullTailCount} 轮原文 + ${rehydratedCompactTailCount} 轮精简）`
+          : `与最近 ${rehydratedTailCount} 轮原文`
+        : '';
+    const budgetNote = rehydrationTrimmedByBudget ? '（已自动适配 Hook 体积上限）' : '';
     injectSteps.push({
       systemMessage: {
         systemMessage: '',
         metadata: {
-          user_markdown: `> 🗜️ *检测到原生上下文压缩，已重新载入角色卡、预设规则、常驻世界书、当前变量${
-            rehydratedTailCount > 0 ? `与最近 ${rehydratedTailCount} 轮原文` : ''
-          }${rehydrationTrimmedByBudget ? '（已自动适配 Hook 体积上限）' : ''}，可继续游玩*`,
+          user_markdown: `> 🗜️ *检测到原生上下文压缩，已重新载入角色卡、预设规则、常驻世界书、当前变量${tailDesc}${budgetNote}，可继续游玩*`,
         },
       },
     });
