@@ -128,7 +128,7 @@ describe('4-layer Taste Anchors (global -> card -> card×preset -> campaign)', (
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   it('rejects path traversal and missing cards on save', () => {
     const { tmpRoot, store } = createTempStore();

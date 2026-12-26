@@ -30,8 +30,14 @@ import {
   formatPersistedPanelsForRehydration,
   readDirectorNotesFromVars,
 } from '../src/shared/panel-ledger.js';
-import { extractOocExcerptsFromTranscript, readLatestUserStepInfo } from '../src/shared/telemetry.js';
+import {
+  extractOocExcerptsFromTranscript,
+  readLatestUserStepInfo,
+  stripLegacyStoryWrappers,
+} from '../src/shared/telemetry.js';
 import { runPreInvocation } from '../src/hooks/pre-invocation.js';
+import { createDefaultNarrativePreset } from '../src/shared/default-preset.js';
+import { listReferenceFiles, readReferenceFile } from '../src/shared/reference-reader.js';
 
 function makeEntry(
   overrides: Partial<LorebookEntry> & { uid: string; comment: string; content: string },
@@ -365,5 +371,104 @@ describe('Thin-stack context, directorNotes, lore budgets, and stability fixes',
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('never injects #0 opening greeting on mid-campaign tight-budget rehydration and preserves recent tail turns', () => {
+    const campaign = makeCampaign({ keepTailTurns: 6, rehydrationFullTailTurns: 2 });
+    const heavyCard: CharacterCardData = {
+      ...makeCard(),
+      description: '超长角色设定详述。'.repeat(1200),
+      firstMessage: 'UNIQUE_OPENING_GREETING_SHOULD_NOT_APPEAR_MID_CAMPAIGN',
+    };
+    const heavyWb: WorldbookData = {
+      id: 'wb_a',
+      name: '厚重常驻书',
+      entries: [
+        makeEntry({
+          uid: 'const_heavy',
+          comment: '常驻总纲',
+          constant: true,
+          content: '常驻世界法则条目详情。'.repeat(1400),
+        }),
+      ],
+      createdAt: '',
+      updatedAt: '',
+    };
+    const arcTurns: StoryTurn[] = [1, 2, 3, 4].map((n) =>
+      makeTurn(n, `行动 ${n}`, `第 ${n} 楼战斗现场：关键台词_FLOOR_${n}`),
+    );
+    const rehyd = buildPostCheckpointRehydrationSections({
+      campaign,
+      card: heavyCard,
+      preset: createDefaultNarrativePreset(),
+      worldbooks: [heavyWb],
+      archiveMarkdown: '',
+      handoffTail: [],
+      arcTurns,
+      campaignVars: { [DIRECTOR_NOTES_VAR_KEY]: '长线暗流：幕后派系将在次日黎明换防。' },
+      checkpointStepIndex: 231,
+      maxTotalBytes: 24_000,
+    });
+    const joined = rehyd.sections.join('\n\n---\n\n');
+    expect(Buffer.byteLength(joined, 'utf8')).toBeLessThanOrEqual(24_000);
+    expect(joined).not.toContain('UNIQUE_OPENING_GREETING_SHOULD_NOT_APPEAR_MID_CAMPAIGN');
+    expect(joined).not.toContain('## #0 开场白');
+    expect(joined).toContain('关键台词_FLOOR_4');
+    expect(joined).toContain('长线暗流：幕后派系将在次日黎明换防。');
+    expect(rehyd.rehydratedTailCount).toBeGreaterThanOrEqual(1);
+  });
+
+  it('filters tooling configs, dotfiles, and .catalog-ignore dirs from reference catalog while preserving blind-link reads', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ref-filter-'));
+    try {
+      fs.mkdirSync(path.join(tmpDir, 'repo'), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, 'classified'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, 'repo', '.prettierrc.json'), '{}', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'repo', 'package.json'), '{"name":"x"}', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'repo', 'tsconfig.json'), '{}', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'repo', 'guide.md'), '# 公开指南\n内容', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'classified', '.catalog-ignore'), 'sealed\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'classified', 'CL4.md'), '# 四级密卷\n机密档案内容', 'utf8');
+
+      const listed = listReferenceFiles(tmpDir).map((f) => f.relPath);
+      expect(listed).toEqual(['repo/guide.md']);
+
+      // Explicit blind-link path inside .catalog-ignore dir remains readable
+      const readRes = readReferenceFile(tmpDir, 'classified/CL4.md', { mode: 'search', query: '机密档案' });
+      expect(readRes.matches?.length).toBe(1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('includes director intuition and dual-lens thinking guide in default narrative preset', () => {
+    const preset = createDefaultNarrativePreset();
+    const ids = preset.modules.map((m) => m.id);
+    expect(ids).toContain('mod_director_intuition');
+    expect(preset.outputContractTheater).toContain('directorNotes');
+    const thinking = preset.modules.find((m) => m.id === 'mod_thinking_guide');
+    expect(thinking?.content).toContain('拉远看一眼脉络');
+    expect(thinking?.content).toContain('directorNotes');
+  });
+
+  it('strips trailing leaked commit/tool meta-directives without touching genuine narrative prose', () => {
+    const inlineLeak =
+      "铝罐里的热咖啡还冒着淡淡的焦苦香气，细雨遮住了南岸河道低矮杂乱的屋脊线。 [+commit now] Let's NOT write `[+commit now]` in output—clean stop! Let's call `rp_commit_turn` right now!";
+    expect(stripLegacyStoryWrappers(inlineLeak)).toBe(
+      '铝罐里的热咖啡还冒着淡淡的焦苦香气，细雨遮住了南岸河道低矮杂乱的屋脊线。',
+    );
+
+    const multiParaInlineLeak =
+      "第一段雨夜街景描写。\n\n第二段收尾句子。 [+commit now] Let's call `rp_commit_turn` right now!";
+    expect(stripLegacyStoryWrappers(multiParaInlineLeak)).toBe(
+      '第一段雨夜街景描写。\n\n第二段收尾句子。',
+    );
+
+    const paraLeak =
+      '她合上笔记本，听见雨声敲在窗台。\n\nLet\'s call `rp_commit_turn` right now with updated directorNotes.';
+    expect(stripLegacyStoryWrappers(paraLeak)).toBe('她合上笔记本，听见雨声敲在窗台。');
+
+    const cleanProse = '她低声说：“Let\'s go now.” 随即转身走进雨幕。';
+    expect(stripLegacyStoryWrappers(cleanProse)).toBe(cleanProse);
   });
 });

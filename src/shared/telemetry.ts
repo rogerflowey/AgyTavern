@@ -733,23 +733,53 @@ function isLeakedCotParagraph(para: string, alreadyInsideLeak: boolean): boolean
   return false;
 }
 
+const TRAILING_INLINE_META_LEAK_RE =
+  /[ \t]*(?:\[\+\s*commit\b[^\]]*\][^\n]*|(?:Let['’]s|Now\s+let['’]s|I['’]ll|I\s+will|Time\s+to|Calling|Proceeding\s+to)\s+[^\n]*\b(?:rp_commit_turn|rp_ext_call|rp_search_lore|rp_read_reference|rp_recall_floors)\b[^\n]*)$/i;
+
+const TRAILING_PARA_TOOL_LEAK_RE =
+  /(?:\[\+\s*commit\b|\b(?:rp_commit_turn|rp_ext_call|rp_search_lore|rp_read_reference|rp_recall_floors)\b)/i;
+
 /**
- * Strip explicit `<thought>`/`<thinking>`/`<scratchpad>` XML tags and leading leaked
+ * Strip explicit `<thought>`/`<thinking>`/`<scratchpad>` XML tags, leading leaked
  * chain-of-thought callout blocks (e.g. `>[!NOTE] Wait: ... Let's roll 1d2...` emitted by
- * low-thinking models before chained dice/recall tool calls) while leaving all genuine
- * narrative prose and story dice blockquotes (`> **🎲 ...`) untouched.
+ * low-thinking models before chained dice/recall tool calls), and trailing leaked
+ * commit/tool meta-directives (e.g. `[+commit now] Let's call rp_commit_turn right now!`)
+ * while leaving all genuine narrative prose and story dice blockquotes (`> **🎲 ...`) untouched.
  */
 export function stripLeakedCotBlocks(raw: string): string {
   const withoutXml = String(raw || '').replace(EXPLICIT_THINKING_TAG_RE, '').trim();
   if (!withoutXml) return '';
   const parts = withoutXml.split(/\r?\n\s*\r?\n/);
-  let idx = 0;
-  while (idx < parts.length && isLeakedCotParagraph(parts[idx], idx > 0)) {
-    idx += 1;
+
+  // Strip inline trailing commit/tool meta-directives BEFORE paragraph-level CoT filtering
+  // so a genuine final story paragraph that accidentally ends with `[+commit now] Let's call
+  // rp_commit_turn...` keeps its narrative prose intact instead of being dropped wholesale.
+  while (parts.length > 0) {
+    const cleanedLast = parts[parts.length - 1]
+      .replace(TRAILING_INLINE_META_LEAK_RE, '')
+      .trimEnd();
+    if (cleanedLast) {
+      parts[parts.length - 1] = cleanedLast;
+      break;
+    }
+    parts.pop();
   }
-  if (idx === 0) return withoutXml;
-  if (idx >= parts.length) return '';
-  return parts.slice(idx).join('\n\n').trim();
+  if (parts.length === 0) return '';
+
+  let start = 0;
+  while (start < parts.length && isLeakedCotParagraph(parts[start], start > 0)) {
+    start += 1;
+  }
+  let end = parts.length;
+  while (
+    end > start &&
+    TRAILING_PARA_TOOL_LEAK_RE.test(parts[end - 1]) &&
+    isLeakedCotParagraph(parts[end - 1], false)
+  ) {
+    end -= 1;
+  }
+  if (start >= end) return '';
+  return parts.slice(start, end).join('\n\n').trim();
 }
 
 /**

@@ -1143,6 +1143,7 @@ function compactSectionsToByteBudget(sections: string[], maxTotalBytes: number):
 
   // Shrink verbose sections in ascending importance order; never touch banner (idx 0) or OOC Canon / contracts
   const shrinkPriorities: Array<{ test: (s: string) => boolean; minBytes: number }> = [
+    { test: (s) => s.startsWith('## #0 开场白'), minBytes: 1200 },
     { test: (s) => s.startsWith('## 上次压缩保留的尾部原文衔接'), minBytes: 4000 },
     { test: (s) => s.startsWith('## 世界书动态词条目录索引'), minBytes: 1200 },
     { test: (s) => s.startsWith('## 不可变分幕年表'), minBytes: 1600 },
@@ -1309,11 +1310,20 @@ export function buildPostCheckpointRehydrationSections(params: {
         break;
       }
     }
-    effectiveTail = keptRev.reverse();
+    // When uncompacted static sections alone already exceed `maxTotalBytes` (e.g. heavy rulebook
+    // cards under a tight 44KB emergency cap), keep at least the latest 1-2 turns so
+    // `compactSectionsToByteBudget` trims verbose static blocks and recent tail proportionally
+    // instead of wiping 100% of recent story continuity.
+    effectiveTail = keptRev.length > 0 ? keptRev.reverse() : mergedTail.slice(-2);
     if (effectiveTail.length < mergedTail.length) {
       trimmedByBudget = true;
     }
   }
+
+  // Only include the #0 opening greeting when the campaign genuinely has zero prior turns
+  // (never fall back to injecting #0 greeting mid-campaign if tail turns were trimmed by budget!).
+  const hasAnyPriorTurns =
+    mergedTail.length > 0 || params.arcTurns.length > 0 || params.handoffTail.length > 0;
 
   // Do NOT re-inject stale legacy archive.md here: the freshly generated native
   // <CONTEXT_SUMMARY> + deterministic Episode Chronicle + OOC Canon supersede legacy archive.md.
@@ -1330,7 +1340,7 @@ export function buildPostCheckpointRehydrationSections(params: {
     referenceFiles: params.referenceFiles,
     outputMode: params.outputMode,
     branch: params.branch,
-    includeOpeningGreeting: effectiveTail.length === 0,
+    includeOpeningGreeting: !hasAnyPriorTurns,
   });
 
   const includedCount = built.tailStats?.includedCount ?? effectiveTail.length;

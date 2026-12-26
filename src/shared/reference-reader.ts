@@ -51,6 +51,18 @@ export interface ReferenceReadResult {
 
 const ALLOWED_EXT_REGEX = /\.(txt|md|json)$/i;
 const MAX_LIST_DEPTH = 2;
+const CATALOG_IGNORE_MARKER = '.catalog-ignore';
+const IGNORED_CONFIG_FILENAMES = new Set([
+  'package.json',
+  'package-lock.json',
+  'tsconfig.json',
+  'jsconfig.json',
+  'biome.json',
+  'deno.json',
+  'vercel.json',
+  'netlify.json',
+  'composer.json',
+]);
 
 const CHAPTER_PATTERNS: RegExp[] = [
   /^第[零〇一二两三四五六七八九十百千万0-9]+[章节回卷集部].*/,
@@ -216,6 +228,9 @@ export function listReferenceFiles(referencesDir: string): ReferenceFileInfo[] {
     }
 
     for (const entry of entries) {
+      // Skip dotfiles & dot-directories (e.g. .git, .prettierrc.json, .catalog-ignore)
+      if (entry.name.startsWith('.')) continue;
+
       const fullPath = path.join(currentDir, entry.name);
       let realEntry: string;
       let stat: fs.Stats;
@@ -228,11 +243,17 @@ export function listReferenceFiles(referencesDir: string): ReferenceFileInfo[] {
       }
 
       if (stat.isDirectory()) {
+        // Respect directory-level catalog seal (files remain readable by explicit blind-link path)
+        if (fs.existsSync(path.join(fullPath, CATALOG_IGNORE_MARKER))) continue;
         if (depth < MAX_LIST_DEPTH && !visitedDirs.has(realEntry)) {
           visitedDirs.add(realEntry);
           walk(fullPath, depth + 1);
         }
-      } else if (stat.isFile() && ALLOWED_EXT_REGEX.test(entry.name)) {
+      } else if (
+        stat.isFile() &&
+        ALLOWED_EXT_REGEX.test(entry.name) &&
+        !IGNORED_CONFIG_FILENAMES.has(entry.name.toLowerCase())
+      ) {
         const relPath = path.relative(realBase, fullPath).split(path.sep).join('/');
         results.push({ relPath, sizeBytes: stat.size });
       }
