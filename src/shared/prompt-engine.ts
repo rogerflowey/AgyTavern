@@ -504,8 +504,8 @@ export function buildSessionStartSections(params: {
       workspacePaths
         ? `- **状态动静分层**：高频数值/资源/态势（如 HP、AC、浊度、弹夹、先攻等）直接在 \`rp_commit_turn.hud\` 提交增量（未传键自动继承、传 \`null\` 删除），作为面板的引用变量（不另渲染多余 UI 条）；低频结构化面板与幕后手记以原生 Markdown 文件存于 \`${workspacePaths.stateDir}\`（\`${workspacePaths.panelsDir}/<key>.md\` 与 \`${workspacePaths.directorNotesFile}\`），面板内用 \`{{hud.<key>}}\` 或 \`{{hud.<key>|默认值}}\` 引用实时数值，常规数值变动完全无需 \`edit_file\`；确需改文件时，可在写完正文后与 \`rp_commit_turn\` **同轮并行发出**（系统会自动协调写入屏障与提交后同步，随本楼拍快照并支持 Fork/Revert 自动回滚）。`
         : '- **状态动静分层**：高频数值/资源/态势在 `rp_commit_turn.hud` 提交增量（未传自动继承、传 `null` 删除）；低频结构化面板与幕后手记以原生 Markdown 文件存于分支 `state/` 目录（面板内支持 `{{hud.<key>}}` 实时联动渲染），有结构变动时直接 `edit_file`/`write_file` 并可与 `rp_commit_turn` 同轮并行发出。',
-      '- 正文写完后，**必须在同一次响应内立即附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）提交本轮瞬时元数据与高频 `hud` 增量（按当前预设契约填写 `options`、`comment`、`location`/`timeOfDay`/`mood`/`outfit`/`summary`、`tags`、`hud` 及可选一次性 `panels`，**无需重复传入 `game`**；**严禁先输出“本轮正文已完成，以下提交元数据”等预告语后停下不调工具**），以在正文下方渲染选项、面板与状态底栏。',
-      '- 工具返回后，**仅输出单个 `✦` 结束本轮**（不要再输出任何文字、总结或道歉）。',
+      '- 正文写完后，**在正文末尾另起一行落单个 `✦` 并立刻在同一响应内附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）提交本轮瞬时元数据与高频 `hud` 增量（按当前预设契约填写 `options`、`comment`、`location`/`timeOfDay`/`mood`/`outfit`/`summary`、`tags`、`hud` 及可选一次性 `panels`，**无需重复传入 `game`**；**不要写“本轮正文已完成，以下提交元数据”等预告语**）。',
+      '- 工具返回后，**仅输出单个 `✦` 结束本轮**。',
       '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
     ].join('\n'),
   );
@@ -949,8 +949,11 @@ export function buildPreInvocationTail(params: {
     const routeHint = branchId
       ? `（传 \`campaignId: "${campaign.id}", branchId: "${branchId}"\`，勿传 \`game\`）`
       : `（传 \`campaignId: "${campaign.id}"\`，勿传 \`game\`）`;
+    const hasActiveExtensions = (campaign.activeExtensionIds || []).length > 0;
     ruleLines.push(
-      `[本轮锚点 · 正文流式模式（必守）] 先在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 标签，正文末尾**勿写 \`✦\`**），随后**必须在同一次回复内直接调用** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交本轮元数据${routeHint}。`,
+      hasActiveExtensions
+        ? `[本轮锚点 · 正文流式模式（必守）] 直接在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签）；中途停笔调用扩展工具（\`rp_ext_call\`）时在段末另起一行落 \`✦\` 并立刻同轮调用，拿到结果后继续续写；整楼写完末尾另起一行落 \`✦\` 并同轮附带调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，工具返回后仅输出 \`✦\`。`
+        : `[本轮锚点 · 正文流式模式（必守）] 直接在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签）；写完末尾另起一行落 \`✦\` 并同轮附带调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，工具返回后仅输出 \`✦\`。`,
     );
     if (suggestAmendHint) {
       ruleLines.push(
