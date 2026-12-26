@@ -753,4 +753,56 @@ describe('Data Guard & Campaign Radar Index', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('supports query-centered excerpt windowing, charOffset intra-floor continuation, and includePanels on oversized floors', () => {
+    const bigFloor = makeTurn({
+      floor: 9,
+      game: '前段环境描写铺垫。'.repeat(220) + '地下铁门背面的暗号是白鸦归巢。' + '后段战斗收尾段落。'.repeat(220),
+      panels: [
+        {
+          key: 'hud',
+          title: '实时状态栏',
+          content: 'HP: 18/18 · 弹药: 6',
+          collapsible: true,
+          defaultCollapsed: true,
+        },
+      ],
+    });
+
+    const centered = recallFloorsHybrid([bigFloor], { query: '白鸦归巢', maxChars: 1100 });
+    expect(centered.formattedText).toContain('暗号是白鸦归巢');
+
+    const part1 = recallFloorsHybrid([bigFloor], { floors: [9], maxChars: 1200 });
+    expect(part1.hasMore).toBe(true);
+    expect(part1.nextCharOffset).toBeGreaterThan(0);
+
+    const part2 = recallFloorsHybrid([bigFloor], {
+      floors: [9],
+      charOffset: part1.nextCharOffset,
+      maxChars: 3400,
+    });
+    expect(part1.formattedText + part2.formattedText).toContain('暗号是白鸦归巢');
+
+    const withPanel = recallFloorsHybrid(
+      [
+        {
+          ...makeTurn({ floor: 9, game: '简短正文。' }),
+          panels: [
+            {
+              key: 'hud',
+              title: '实时状态栏',
+              content: 'HP: 18/18 · 弹药: 6',
+              collapsible: true,
+              defaultCollapsed: true,
+            },
+          ],
+        },
+      ],
+      {
+        floors: [9],
+        includePanels: true,
+      },
+    );
+    expect(withPanel.formattedText).toContain('HP: 18/18');
+  });
 });

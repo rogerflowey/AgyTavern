@@ -691,6 +691,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           fromFloor: { type: 'number', description: 'Optional starting floor number (inclusive).' },
           toFloor: { type: 'number', description: 'Optional ending floor number (inclusive).' },
+          lastN: { type: 'number', description: 'Optional shortcut to recall the newest N floors on this branch (e.g. lastN: 3).' },
           arc: { type: 'number', description: 'Optional specific arc number.' },
           query: { type: 'string', description: 'Optional keyword/phrase to search for.' },
           starredOnly: { type: 'boolean', description: 'If true, only include starred bookmark floors.' },
@@ -708,9 +709,21 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: 'number',
             description: 'Zero-based pagination offset for reading subsequent pages when results exceed single-call budget (default 0).',
           },
+          charOffset: {
+            type: 'number',
+            description: 'Intra-floor character offset to continue reading the second half of an oversized single floor (>3400 chars).',
+          },
+          excerptAroundQuery: {
+            type: 'boolean',
+            description: 'When searching with `query` on oversized floors, center truncated excerpts around matched terms instead of chopping from char 0 (default true when query is set).',
+          },
           summaryOnly: {
             type: 'boolean',
             description: 'When true, returns compact 1-line summaries + short excerpts so many floors fit in one call.',
+          },
+          includePanels: {
+            type: 'boolean',
+            description: 'When true, includes each recalled floor\'s saved status/ledger panels snapshot.',
           },
           maxChars: {
             type: 'number',
@@ -1152,7 +1165,15 @@ async function handleTool(req: CallToolRequest) {
               }
             : undefined;
         const tags: Record<string, string> = {};
-        if (args.tags && typeof args.tags === 'object' && !Array.isArray(args.tags)) {
+        if (Array.isArray(args.tags)) {
+          for (const item of args.tags) {
+            const raw = String(item ?? '').trim();
+            const m = raw.match(/^([^=:：]+)[=:：]([\s\S]+)$/);
+            if (m && m[1].trim() && m[2].trim()) {
+              tags[m[1].trim()] = m[2].trim();
+            }
+          }
+        } else if (args.tags && typeof args.tags === 'object') {
           for (const [k, v] of Object.entries(args.tags as Record<string, unknown>)) {
             const val = String(v ?? '').trim();
             if (k.trim() && val) tags[k.trim()] = val;
@@ -1634,9 +1655,25 @@ async function handleTool(req: CallToolRequest) {
         if (editorHost && !args.branchId && store.listBranches(camp.id).length > 1) throw new Error('该剧目存在多条分支，请指定 branchId。');
         const { allAncestryTurns } = getBranchAncestryTurns({ store, campaign: camp, branch });
 
-        const parsedFloors = parseFloorsArg(args.floors);
-        const fromFloor = toFiniteNumber(args.fromFloor ?? args.startFloor);
-        const toFloor = toFiniteNumber(args.toFloor ?? args.endFloor);
+        const parsedFloors = parseFloorsArg(args.floors ?? args.floorNumbers);
+        let fromFloor = toFiniteNumber(args.fromFloor ?? args.startFloor ?? args.fromSeq);
+        let toFloor = toFiniteNumber(args.toFloor ?? args.endFloor ?? args.toSeq);
+        const lastN = toFiniteNumber(args.lastN);
+        const maxAncestryFloor =
+          allAncestryTurns.length > 0 ? allAncestryTurns[allAncestryTurns.length - 1].floor : 0;
+        const minAncestryFloor = allAncestryTurns.length > 0 ? allAncestryTurns[0].floor : 0;
+        if (
+          parsedFloors.length === 0 &&
+          fromFloor === undefined &&
+          toFloor === undefined &&
+          ((lastN !== undefined && lastN > 0) || args.mode === 'latest')
+        ) {
+          const n = Math.max(1, Math.floor(lastN ?? (toFiniteNumber(args.limit) || 1)));
+          if (maxAncestryFloor > 0) {
+            fromFloor = Math.max(1, maxAncestryFloor - n + 1);
+            toFloor = maxAncestryFloor;
+          }
+        }
         const arc = toFiniteNumber(args.arc);
         const query = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
         const starredOnly = args.starredOnly === true ? true : undefined;
@@ -1651,6 +1688,11 @@ async function handleTool(req: CallToolRequest) {
         const rawOffset = toFiniteNumber(args.offset);
         const offset =
           rawOffset !== undefined ? Math.max(0, Math.floor(rawOffset)) : 0;
+        const rawCharOffset = toFiniteNumber(args.charOffset);
+        const charOffset =
+          rawCharOffset !== undefined ? Math.max(0, Math.floor(rawCharOffset)) : 0;
+        const excerptAroundQuery =
+          typeof args.excerptAroundQuery === 'boolean' ? args.excerptAroundQuery : undefined;
         const summaryOnly = args.summaryOnly === true;
         const rawMaxChars = toFiniteNumber(args.maxChars);
         // Hard-cap output to <= MAX_SAFE_MCP_RECALL_CHARS (3400) so Antigravity never truncates
@@ -1710,16 +1752,23 @@ async function handleTool(req: CallToolRequest) {
           ...(contextWindow !== undefined ? { contextWindow } : {}),
           ...(limit !== undefined ? { limit } : {}),
           offset,
+          ...(charOffset > 0 ? { charOffset } : {}),
+          ...(excerptAroundQuery !== undefined ? { excerptAroundQuery } : {}),
           summaryOnly,
+          ...(args.includePanels === true ? { includePanels: true } : {}),
           maxChars,
         };
 
         const res = recallFloorsHybrid(recallPool, opts);
+        const rangeHint =
+          maxAncestryFloor > 0
+            ? `（当前分支已归档楼层范围：#${minAncestryFloor}–#${maxAncestryFloor}，共 ${allAncestryTurns.length} 楼）`
+            : '（当前分支尚无已归档楼层）';
         return {
           content: [
             {
               type: 'text',
-              text: res.formattedText || '未检索到匹配的楼层或 OOC 记录。',
+              text: res.formattedText || `未检索到匹配的楼层或 OOC 记录${rangeHint}。`,
             },
           ],
         };
@@ -1774,12 +1823,34 @@ async function handleTool(req: CallToolRequest) {
           : cfg.activePresetId
             ? store.getPreset(cfg.activePresetId)
             : null;
-        const extId = typeof args.extension === 'string' ? args.extension.trim() : '';
+        const extIdRaw =
+          args.extension ?? args.extensionId ?? args.pluginId ?? args.extId ?? '';
+        const extId = typeof extIdRaw === 'string' ? extIdRaw.trim() : '';
         const actionName = typeof args.action === 'string' ? args.action.trim() : '';
-        const actionArgs =
+        const rawNestedArgs =
           args.args && typeof args.args === 'object' && !Array.isArray(args.args)
             ? (args.args as Record<string, unknown>)
-            : {};
+            : args.params && typeof args.params === 'object' && !Array.isArray(args.params)
+              ? (args.params as Record<string, unknown>)
+              : null;
+        const actionArgs: Record<string, unknown> = rawNestedArgs
+          ? rawNestedArgs
+          : Object.fromEntries(
+              Object.entries(args).filter(
+                ([k]) =>
+                  ![
+                    'extension',
+                    'extensionId',
+                    'pluginId',
+                    'extId',
+                    'action',
+                    'campaignId',
+                    'branchId',
+                    'conversationId',
+                    'toolSummary',
+                  ].includes(k),
+              ),
+            );
         const res = await invokeExtensionAction({
           store,
           campaign: camp,

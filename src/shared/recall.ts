@@ -18,8 +18,14 @@ export interface RecallOptions {
   limit?: number;
   /** Zero-based hit offset for paginating large result sets (default 0) */
   offset?: number;
+  /** Intra-hit character offset for continuing long single-floor prose beyond maxChars (default 0) */
+  charOffset?: number;
+  /** When true (default when query is set), center truncated single-floor excerpts around matched terms */
+  excerptAroundQuery?: boolean;
   /** When true, render compact 1-line summary + brief excerpt per hit */
   summaryOnly?: boolean;
+  /** When true, include each recalled floor's saved `panels` snapshots verbatim */
+  includePanels?: boolean;
   /** Default 12000 (MCP rp_recall_floors caps at MAX_SAFE_MCP_RECALL_CHARS = 3400) */
   maxChars?: number;
 }
@@ -38,6 +44,8 @@ export interface RecallResult {
   offset: number;
   hasMore: boolean;
   nextOffset?: number;
+  /** Exact character offset to resume reading a truncated single floor */
+  nextCharOffset?: number;
   truncatedByBudget: boolean;
   usedChars: number;
   formattedText: string;
@@ -182,7 +190,7 @@ function compareTurnsChronological(a: StoryTurn, b: StoryTurn): number {
   return a.arc - b.arc || a.floor - b.floor || a.timestamp.localeCompare(b.timestamp);
 }
 
-function formatSingleHit(hit: RecallHit, summaryOnly = false): string {
+function formatSingleHit(hit: RecallHit, summaryOnly = false, includePanels = false): string {
   const { turn, score, reason, matchedTerms } = hit;
   const metaBits: string[] = [reason];
   if (reason === 'match') {
@@ -240,6 +248,21 @@ function formatSingleHit(hit: RecallHit, summaryOnly = false): string {
     lines.push(`- **备注**: ${turn.comment.trim()}`);
   }
 
+  if (Array.isArray(turn.panels) && turn.panels.length > 0) {
+    if (includePanels) {
+      lines.push('- **该楼面板快照**:');
+      for (const p of turn.panels) {
+        const keyPart = p.key ? ` (\`${p.key}\`)` : '';
+        lines.push(`#### ${p.title}${keyPart}\n${String(p.content || '').trim()}`);
+      }
+    } else {
+      const panelNames = turn.panels
+        .map((p) => (p.key ? `\`${p.key}\`(${p.title})` : p.title))
+        .join('、');
+      lines.push(`- **附带面板**: ${panelNames}（需查看该楼面板内容可传 \`includePanels: true\`）`);
+    }
+  }
+
   return lines.join('\n');
 }
 
@@ -250,6 +273,111 @@ function truncateTextToBudget(text: string, maxChars: number): string {
     return text.slice(0, maxChars);
   }
   return text.slice(0, maxChars - suffix.length) + suffix;
+}
+
+function sliceFormattedHitWithOptions(params: {
+  formatted: string;
+  budget: number;
+  charOffset: number;
+  queryPhrases: string[];
+  queryTokens: string[];
+  excerptAroundQuery: boolean;
+}): { text: string; truncated: boolean; nextCharOffset?: number } {
+  const { formatted, budget, charOffset, queryPhrases, queryTokens, excerptAroundQuery } = params;
+  const totalLen = formatted.length;
+  if (charOffset <= 0 && totalLen <= budget) {
+    return { text: formatted, truncated: false };
+  }
+
+  // Explicit intra-floor continuation via charOffset
+  if (charOffset > 0) {
+    const start = Math.min(charOffset, totalLen);
+    const headerEnd = formatted.indexOf('\n');
+    const titleLine = headerEnd > 0 && headerEnd <= 140 ? formatted.slice(0, headerEnd) : '';
+    const prefix = titleLine
+      ? `${titleLine}\n…[自第 ${start} 字续读]\n`
+      : `…[自第 ${start} 字续读]\n`;
+    if (budget <= prefix.length + 24) {
+      const end = Math.min(totalLen, start + budget);
+      return {
+        text: formatted.slice(start, end),
+        truncated: end < totalLen,
+        ...(end < totalLen ? { nextCharOffset: end } : {}),
+      };
+    }
+    const suffix = '\n…[后续截断]';
+    const remaining = totalLen - start;
+    if (prefix.length + remaining <= budget) {
+      return { text: `${prefix}${formatted.slice(start)}`, truncated: false };
+    }
+    const take = Math.max(1, budget - prefix.length - suffix.length);
+    const end = Math.min(totalLen, start + take);
+    return {
+      text: `${prefix}${formatted.slice(start, end)}${suffix}`,
+      truncated: true,
+      ...(end < totalLen ? { nextCharOffset: end } : {}),
+    };
+  }
+
+  // Query-centered excerpt window when a matched large turn exceeds single-call budget
+  if (excerptAroundQuery && (queryPhrases.length > 0 || queryTokens.length > 0) && budget >= 140) {
+    const lower = formatted.toLowerCase();
+    const headerEnd = formatted.indexOf('\n');
+    const titleLine = headerEnd > 0 && headerEnd <= 140 ? formatted.slice(0, headerEnd) : '';
+    const searchStart = titleLine ? headerEnd + 1 : 0;
+
+    let bestPos = -1;
+    for (const ph of queryPhrases) {
+      const idx = lower.indexOf(ph, searchStart);
+      if (idx !== -1) {
+        bestPos = idx;
+        break;
+      }
+    }
+    if (bestPos === -1) {
+      for (const tok of queryTokens) {
+        const idx = lower.indexOf(tok, searchStart);
+        if (idx !== -1) {
+          bestPos = idx;
+          break;
+        }
+      }
+    }
+
+    if (bestPos !== -1 && bestPos > Math.floor(budget * 0.65)) {
+      const leadMarker = titleLine
+        ? `${titleLine}\n…[前文省略，定位至关键词命中处]\n`
+        : '…[前文省略，定位至关键词命中处]\n';
+      const tailMarker = '\n…[后续截断]';
+      const usable = budget - leadMarker.length - tailMarker.length;
+      if (usable >= 40) {
+        const winStart = Math.max(searchStart, bestPos - Math.floor(usable * 0.35));
+        const winEnd = Math.min(totalLen, winStart + usable);
+        const suffix = winEnd < totalLen ? tailMarker : '';
+        return {
+          text: `${leadMarker}${formatted.slice(winStart, winEnd)}${suffix}`,
+          truncated: true,
+          ...(winEnd < totalLen ? { nextCharOffset: winEnd } : {}),
+        };
+      }
+    }
+  }
+
+  const suffix = '\n…[truncated]';
+  if (budget <= suffix.length) {
+    const end = Math.min(totalLen, budget);
+    return {
+      text: formatted.slice(0, end),
+      truncated: end < totalLen,
+      ...(end < totalLen ? { nextCharOffset: end } : {}),
+    };
+  }
+  const end = Math.min(totalLen, budget - suffix.length);
+  return {
+    text: formatted.slice(0, end) + suffix,
+    truncated: true,
+    ...(end < totalLen ? { nextCharOffset: end } : {}),
+  };
 }
 
 /**
@@ -263,10 +391,14 @@ export function recallFloorsHybrid(
 ): RecallResult {
   const limit = Math.max(1, opts.limit ?? 12);
   const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+  const charOffset = Math.max(0, Math.floor(opts.charOffset ?? 0));
   const summaryOnly = Boolean(opts.summaryOnly);
   const maxChars = Math.max(1, opts.maxChars ?? 12000);
   const query = (opts.query ?? '').trim();
   const hasQuery = query.length > 0;
+  const excerptAroundQuery = opts.excerptAroundQuery ?? hasQuery;
+  const queryTokensForWindow = hasQuery ? Array.from(new Set(tokenizeForRecall(query))) : [];
+  const queryPhrasesForWindow = hasQuery ? extractQueryPhrases(query) : [];
   const hasCoords =
     (Array.isArray(opts.floors) && opts.floors.length > 0) ||
     typeof opts.fromFloor === 'number' ||
@@ -476,12 +608,13 @@ export function recallFloorsHybrid(
     formatted: string;
   }
 
+  const includePanels = Boolean(opts.includePanels);
   const allCandidates: CandidateEntry[] = Array.from(hitByIndex.entries())
     .sort((a, b) => a[0] - b[0])
     .map(([scopedIdx, hit]) => ({
       scopedIdx,
       hit,
-      formatted: formatSingleHit(hit, summaryOnly),
+      formatted: formatSingleHit(hit, summaryOnly, includePanels),
     }));
 
   // Prioritize primary hits (match/coord by score desc, then chronological) before window hits
@@ -499,37 +632,72 @@ export function recallFloorsHybrid(
   const admitted: CandidateEntry[] = [];
   let runningChars = 0;
   let truncatedByBudget = false;
+  let nextCharOffset: number | undefined;
+  let truncatedFloorNum: number | undefined;
   const sep = summaryOnly ? '\n' : '\n\n';
-  const reserveFooterBudget = maxChars >= 240 ? 110 : 0;
+  const reserveFooterBudget = maxChars >= 240 ? 125 : 0;
   const effectiveBudget = Math.max(1, maxChars - reserveFooterBudget);
 
   for (const entry of pageSlice) {
     const sepCost = admitted.length > 0 ? sep.length : 0;
     const needed = sepCost + entry.formatted.length;
-    if (runningChars + needed <= effectiveBudget) {
+    if (admitted.length === 0 && charOffset > 0) {
+      const sliced = sliceFormattedHitWithOptions({
+        formatted: entry.formatted,
+        budget: effectiveBudget,
+        charOffset,
+        queryPhrases: queryPhrasesForWindow,
+        queryTokens: queryTokensForWindow,
+        excerptAroundQuery: false,
+      });
+      admitted.push({ ...entry, formatted: sliced.text });
+      runningChars = sliced.text.length;
+      truncatedByBudget = sliced.truncated;
+      nextCharOffset = sliced.nextCharOffset;
+      truncatedFloorNum = entry.hit.turn.floor;
+      break;
+    } else if (runningChars + needed <= effectiveBudget) {
       admitted.push(entry);
       runningChars += needed;
     } else if (admitted.length === 0) {
-      // Always keep at least 1 hit, gracefully truncating if needed
-      const truncatedFormatted = truncateTextToBudget(entry.formatted, effectiveBudget);
-      admitted.push({ ...entry, formatted: truncatedFormatted });
-      runningChars = truncatedFormatted.length;
+      // Always keep at least 1 hit, centering around query match or emitting charOffset continuation
+      const sliced = sliceFormattedHitWithOptions({
+        formatted: entry.formatted,
+        budget: effectiveBudget,
+        charOffset: 0,
+        queryPhrases: queryPhrasesForWindow,
+        queryTokens: queryTokensForWindow,
+        excerptAroundQuery,
+      });
+      admitted.push({ ...entry, formatted: sliced.text });
+      runningChars = sliced.text.length;
       truncatedByBudget = true;
+      nextCharOffset = sliced.nextCharOffset;
+      truncatedFloorNum = entry.hit.turn.floor;
+      break;
     } else {
       truncatedByBudget = true;
     }
   }
 
-  const hasMore = offset + admitted.length < totalCandidates;
-  const nextOffset = hasMore ? offset + admitted.length : undefined;
+  const hasMoreHits = offset + admitted.length < totalCandidates;
+  const hasMore = hasMoreHits || nextCharOffset !== undefined;
+  const nextOffset = hasMoreHits ? offset + admitted.length : undefined;
 
   // Restore chronological order (arc, floor)
   admitted.sort((a, b) => a.scopedIdx - b.scopedIdx);
   let formattedText = admitted.map((e) => e.formatted).join(sep);
 
   if (hasMore && reserveFooterBudget > 0) {
-    const remaining = totalCandidates - (offset + admitted.length);
-    const footer = `\n\n[分页提示] 已展示 ${offset + 1}–${offset + admitted.length}/${totalCandidates} 条命中（剩余 ${remaining} 条）；传 offset: ${nextOffset} 查看下一页，或传 summaryOnly: true 浏览概览。`;
+    const hints: string[] = [];
+    if (nextCharOffset !== undefined && truncatedFloorNum !== undefined) {
+      hints.push(`传 floors: [${truncatedFloorNum}], charOffset: ${nextCharOffset} 续读本楼后半段`);
+    }
+    if (hasMoreHits) {
+      const remaining = totalCandidates - (offset + admitted.length);
+      hints.push(`已展示 ${offset + 1}–${offset + admitted.length}/${totalCandidates} 条（余 ${remaining} 条），传 offset: ${nextOffset} 翻页或 summaryOnly: true 看概览`);
+    }
+    const footer = `\n\n[分页提示] ${hints.join('；')}。`;
     if (formattedText.length + footer.length <= maxChars) {
       formattedText += footer;
     }
@@ -542,6 +710,7 @@ export function recallFloorsHybrid(
     offset,
     hasMore,
     ...(nextOffset !== undefined ? { nextOffset } : {}),
+    ...(nextCharOffset !== undefined ? { nextCharOffset } : {}),
     truncatedByBudget,
     usedChars: formattedText.length,
     formattedText,

@@ -189,9 +189,30 @@ const DICE_MANIFEST: AgyExtensionManifest = {
 };
 
 function parseSingleRollArg(raw: Record<string, unknown>): DiceRollRequest {
+  const rawExpr =
+    typeof raw.expr === 'string'
+      ? raw.expr
+      : typeof raw.expression === 'string'
+        ? raw.expression
+        : typeof raw.formula === 'string'
+          ? raw.formula
+          : undefined;
+  const rawReason =
+    typeof raw.reason === 'string'
+      ? raw.reason.trim()
+      : typeof raw.label === 'string'
+        ? raw.label.trim()
+        : undefined;
+  const rawTarget =
+    typeof raw.target === 'number' && Number.isFinite(raw.target)
+      ? raw.target
+      : typeof raw.dc === 'number' && Number.isFinite(raw.dc)
+        ? raw.dc
+        : undefined;
+  const hasExplicitDc = typeof raw.dc === 'number' && Number.isFinite(raw.dc);
   return {
-    expr: typeof raw.expr === 'string' ? raw.expr : typeof raw.expression === 'string' ? raw.expression : undefined,
-    reason: typeof raw.reason === 'string' ? raw.reason.trim() : undefined,
+    expr: rawExpr,
+    reason: rawReason,
     ruleset:
       raw.ruleset === 'anko' ||
       raw.ruleset === 'coc' ||
@@ -199,15 +220,19 @@ function parseSingleRollArg(raw: Record<string, unknown>): DiceRollRequest {
       raw.ruleset === 'plain' ||
       raw.ruleset === 'auto'
         ? raw.ruleset
-        : 'auto',
-    target: typeof raw.target === 'number' && Number.isFinite(raw.target) ? raw.target : undefined,
+        : hasExplicitDc
+          ? 'dnd'
+          : 'auto',
+    target: rawTarget,
     comparator:
       raw.comparator === '<=' ||
       raw.comparator === '<' ||
       raw.comparator === '>=' ||
       raw.comparator === '>'
         ? raw.comparator
-        : undefined,
+        : hasExplicitDc
+          ? '>='
+          : undefined,
     bonusDice: typeof raw.bonusDice === 'number' ? raw.bonusDice : undefined,
     penaltyDice: typeof raw.penaltyDice === 'number' ? raw.penaltyDice : undefined,
     advantage: raw.advantage === true,
