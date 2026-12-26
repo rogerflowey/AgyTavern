@@ -19,7 +19,8 @@ import {
   collectAllLoreEntriesAnnotated,
   estimateTextTokens,
   evaluateSelectiveLogic,
-  hasHandcraftedLoreToc,
+  getHandcraftedTocSourceGroups,
+  getLoreSourceGroupKey,
   matchesLoreKeyword,
   scanTriggeredLoreWithBudget,
 } from './lore-engine.js';
@@ -158,18 +159,43 @@ export function splitIntoHookChunks(text: string, maxBytes = 18000): string[] {
   const chunks: string[] = [];
   let buf = '';
 
+  const splitTrailingHeadingBlock = (
+    chunkText: string,
+  ): { head: string; trailingHeading: string } | null => {
+    const idx = chunkText.lastIndexOf('\n\n');
+    if (idx <= 0) return null;
+    const head = chunkText.slice(0, idx).trimEnd();
+    const tail = chunkText.slice(idx + 2);
+    if (!head || !/^#{1,4}\s+/.test(tail)) return null;
+    if (Buffer.byteLength(tail, 'utf8') > 700) return null;
+    return { head, trailingHeading: tail };
+  };
+
   for (const para of paragraphs) {
     const candidate = buf ? `${buf}\n\n${para}` : para;
     if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
       buf = candidate;
     } else {
-      if (buf) chunks.push(buf);
-      if (Buffer.byteLength(para, 'utf8') <= maxBytes) {
-        buf = para;
+      let carry = '';
+      if (buf) {
+        const splitHead = splitTrailingHeadingBlock(buf);
+        if (
+          splitHead &&
+          Buffer.byteLength(`${splitHead.trailingHeading}\n\n${para}`, 'utf8') <= maxBytes
+        ) {
+          chunks.push(splitHead.head);
+          carry = splitHead.trailingHeading;
+        } else {
+          chunks.push(buf);
+        }
+      }
+      const nextPara = carry ? `${carry}\n\n${para}` : para;
+      if (Buffer.byteLength(nextPara, 'utf8') <= maxBytes) {
+        buf = nextPara;
       } else {
         // Fallback split by line (and by UTF-8 byte boundary if a single line itself exceeds maxBytes)
         let lineBuf = '';
-        for (const line of para.split('\n')) {
+        for (const line of nextPara.split('\n')) {
           const cand = lineBuf ? `${lineBuf}\n${line}` : line;
           if (Buffer.byteLength(cand, 'utf8') <= maxBytes) {
             lineBuf = cand;
@@ -217,7 +243,7 @@ export function filterPromptVisibleCampaignVars(
 
 const DEFAULT_REHYDRATION_TAIL_TOKEN_BUDGET = 18000;
 const DEFAULT_REHYDRATION_FULL_TAIL_TURNS = 3;
-const AUTO_LORE_TOC_MIN_ENTRIES = 8;
+const AUTO_LORE_TOC_MIN_ENTRIES = 1;
 
 function formatTailTurnStatusAndTags(t: HandoffTailTurn): string[] {
   const lines: string[] = [];
@@ -509,19 +535,25 @@ export function buildSessionStartSections(params: {
     );
   }
 
-  // Static Worldbook TOC for non-constant entries (auto-enabled on large worldbooks >= 8 dynamic entries
-  // unless a hand-crafted constant TOC/navigation entry already exists)
-  const dynamicCandidateCount = allLore.filter(
-    (x) => x.entry.enabled && !x.entry.constant,
+  // Static Worldbook TOC for non-constant entries (per-worldbook detection:
+  // a hand-crafted TOC inside one mounted worldbook only covers that worldbook's namespace
+  // and never hides dynamic entries from sibling worldbooks that lack a manual TOC).
+  const manualTocGroups = getHandcraftedTocSourceGroups(constantEntries);
+  const excludeGroupsForToc =
+    campaign.injectLoreToc === true ? new Set<string>() : manualTocGroups;
+  const uncoveredDynamicCount = allLore.filter(
+    (x) =>
+      x.entry.enabled &&
+      !x.entry.constant &&
+      !excludeGroupsForToc.has(getLoreSourceGroupKey(x.key)),
   ).length;
-  const hasManualToc = hasHandcraftedLoreToc(constantEntries);
   const shouldInjectToc =
     campaign.injectLoreToc === true ||
-    (campaign.injectLoreToc !== false &&
-      !hasManualToc &&
-      dynamicCandidateCount >= AUTO_LORE_TOC_MIN_ENTRIES);
+    (campaign.injectLoreToc !== false && uncoveredDynamicCount >= AUTO_LORE_TOC_MIN_ENTRIES);
   if (shouldInjectToc) {
-    const toc = buildWorldbookToc(allLore);
+    const toc = buildWorldbookToc(allLore, {
+      excludeSourceGroups: excludeGroupsForToc,
+    });
     if (toc.text) {
       sections.push(sub(toc.text));
     }
@@ -830,7 +862,7 @@ export function buildPreInvocationTail(params: {
     ruleLines.push(
       params.host === 'codex'
         ? '直接在主聊天中写正文，写完同轮调用一次 `rp_commit_turn`，只交元数据。成功后结束本轮。'
-        : `[本轮锚点 · 正文流式模式（必守）] 直接在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签），写完同轮附带调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，工具返回后仅输出 \`✦\`。`,
+        : `[本轮锚点 · 正文流式模式（必守）] 先在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 标签，正文末尾**勿写 \`✦\`**），随后**必须在同一次回复内直接调用** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交本轮元数据${routeHint}。`,
     );
     if (suggestAmendHint) {
       ruleLines.push(

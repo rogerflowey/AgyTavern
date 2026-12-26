@@ -107,7 +107,13 @@ export async function runPreInvocation(
   const cfg = store.getConfig();
   const state = store.getHookState();
 
-  const rawInput = String(payload.lastUserInput || '');
+  const payloadRawInput = String(payload.lastUserInput || '');
+  // If host passes an empty/stripped lastUserInput on Turn 0 slash commands (e.g. `/rp` chip),
+  // fall back to the latest USER_INPUT recorded in transcript so local zero-token handlers still fire.
+  const rawInput =
+    payloadRawInput.trim() || !latestUserInfo?.rawContent?.trim()
+      ? payloadRawInput
+      : latestUserInfo.rawContent;
   const input = sanitizeHostUserMessage(rawInput);
   // Strip leading host quote/mention chips (e.g. `@[Quote]/ooc ...`) when matching slash commands
   const cmdInput = stripLeadingMentionsForCommand(input);
@@ -117,7 +123,9 @@ export async function runPreInvocation(
   let startupInjectSteps: HookInjectStep[] = [];
   let effectiveStartAction: string | null = null;
   const rpCmdMatch = cmdInput.match(/^\/(rp|rp-open)(?:\s+([\s\S]*))?$/i);
-  const hasRpSlashChip = /\/rp\s+is a \[Slash Command\]:/i.test(rawInput);
+  const hasRpSlashChip =
+    /\/rp\s+is a \[Slash Command\]:/i.test(rawInput) ||
+    (!payloadRawInput.trim() && /\/rp\s+is a \[Slash Command\]:/i.test(latestUserInfo?.rawContent || ''));
   if (rpCmdMatch || hasRpSlashChip) {
     const rpArgRaw = (
       rpCmdMatch ? rpCmdMatch[2] || '' : cmdInput.replace(/^\/(rp|rp-open)\b\s*/i, '')
@@ -187,7 +195,8 @@ export async function runPreInvocation(
         injectSteps: [
           {
             systemMessage: {
-              systemMessage: '',
+              systemMessage:
+                '[本地 /rp 命令已由插件直接展示完毕，已结案；请忽略上一条 /rp 命令，不要调用 rp_open_reader]',
               metadata: {
                 user_markdown: `✦ **AgyTavern 已对齐** — 剧目：**${existingBound.campaign.name}**（${existingBound.branch.label} · ${modeLabel}）\n\n[AgyTavern](sidecar://agy-tavern/reader/)\n\n> 网页端无侧栏时可直接用 \`/rp status\`、\`/rp preset\`、\`/rp wb\`、\`/rp help\` 等命令，或点对话后卡片的 **⚙** 控制面板。`,
               },
@@ -292,7 +301,8 @@ export async function runPreInvocation(
         injectSteps: [
           {
             systemMessage: {
-              systemMessage: '',
+              systemMessage:
+                '[本地 /rp 命令已由插件直接展示完毕，已结案；请忽略上一条 /rp 命令，不要调用 rp_open_reader]',
               metadata: { user_markdown: md },
             },
           },
@@ -1058,6 +1068,11 @@ export async function runPreInvocation(
 
   const nextTurnNum = convState.turnCounter + 1;
   const alreadyInjected = new Set<string>(Object.keys(convState.injectedLoreUids));
+  for (const rec of convState.queriedLoreLog ?? []) {
+    if (rec?.key && !rec.summaryOnly) {
+      alreadyInjected.add(rec.key);
+    }
+  }
   const wasPrevOoc = Boolean(convState.lastTurnWasOoc);
   const mentionsRewrite =
     /(重写|改写|重来|重新写|重新生成|改一下|修改一下|微调一下|amend|修订|覆盖上一|前半段.*保留|从.*后面.*写|从.*开始.*重写)/i.test(

@@ -84,6 +84,8 @@ export interface QueriedLoreRecord {
   comment: string;
   source: string;
   turnNum?: number;
+  /** True when the lookup only returned a 1-line summary (should not suppress later full auto-injection) */
+  summaryOnly?: boolean;
 }
 
 export interface QueriedReferenceRecord {

@@ -773,6 +773,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             description: '"search" (default BM25 hybrid), "toc" (compact paginated directory), or "entry" (read single/batch entries verbatim with charOffset).',
           },
           query: { type: 'string', description: 'Keyword/phrase (supports space-separated multi-term queries) for BM25 search or TOC filtering.' },
+          queries: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional multiple keywords/phrases to search together in a single BM25 call.',
+          },
           entryKey: {
             type: 'string',
             description: 'Exact entry key (e.g. "wb:id:uid" or "card:id:uid") or comment/uid when mode is "entry".',
@@ -1835,6 +1840,9 @@ async function handleTool(req: CallToolRequest) {
         const rawMode = typeof args.mode === 'string' ? args.mode.trim() : '';
         const mode = rawMode === 'toc' || rawMode === 'entry' || rawMode === 'search' ? rawMode : undefined;
         const query = typeof args.query === 'string' ? args.query.trim() : '';
+        const queries = Array.isArray(args.queries)
+          ? args.queries.map((q) => String(q || '').trim()).filter(Boolean)
+          : undefined;
         const entryKey = typeof args.entryKey === 'string' ? args.entryKey.trim() : '';
         const entryKeys = Array.isArray(args.entryKeys)
           ? args.entryKeys.map((k) => String(k || '').trim()).filter(Boolean)
@@ -1847,6 +1855,7 @@ async function handleTool(req: CallToolRequest) {
         const res = searchLoreEntriesHybrid(all, {
           ...(mode ? { mode } : {}),
           ...(query ? { query } : {}),
+          ...(queries && queries.length > 0 ? { queries } : {}),
           ...(entryKey ? { entryKey } : {}),
           ...(entryKeys && entryKeys.length > 0 ? { entryKeys } : {}),
           ...(rawLimit !== undefined ? { limit: Math.floor(rawLimit) } : {}),
@@ -1859,7 +1868,9 @@ async function handleTool(req: CallToolRequest) {
               : MAX_SAFE_MCP_RECALL_CHARS,
         });
 
-        // Record actively queried entries for `/compact` lore-used summary
+        // Record actively queried entries for `/compact` lore-used summary AND sync full-content
+        // reads into `injectedLoreUids` / `injectedLoreTokens` so PreInvocation never duplicate-injects
+        // worldbook entries the agent has already read via `rp_search_lore`.
         if (!editorHost && !codex && res.matchedEntries && res.matchedEntries.length > 0) {
           const convId =
             ('conversationId' in resolved && typeof resolved.conversationId === 'string'
@@ -1873,18 +1884,44 @@ async function handleTool(req: CallToolRequest) {
               const prevLog = Array.isArray(convState.queriedLoreLog)
                 ? [...convState.queriedLoreLog]
                 : [];
-              const seen = new Set(prevLog.map((x) => x.key));
+              const indexByKey = new Map(prevLog.map((x, idx) => [x.key, idx]));
+              if (!convState.injectedLoreUids || typeof convState.injectedLoreUids !== 'object') {
+                convState.injectedLoreUids = {};
+              }
               let changed = false;
               for (const m of res.matchedEntries) {
-                if (seen.has(m.key)) continue;
-                seen.add(m.key);
-                prevLog.push({
-                  key: m.key,
-                  comment: m.comment,
-                  source: m.source,
-                  turnNum: convState.turnCounter,
-                });
-                changed = true;
+                const isSummaryOnly = m.summaryOnly === true || args.summaryOnly === true;
+                const existingIdx = indexByKey.get(m.key);
+                if (existingIdx === undefined) {
+                  indexByKey.set(m.key, prevLog.length);
+                  prevLog.push({
+                    key: m.key,
+                    comment: m.comment,
+                    source: m.source,
+                    turnNum: convState.turnCounter,
+                    ...(isSummaryOnly ? { summaryOnly: true } : {}),
+                  });
+                  changed = true;
+                } else if (!isSummaryOnly && prevLog[existingIdx].summaryOnly) {
+                  prevLog[existingIdx] = {
+                    ...prevLog[existingIdx],
+                    turnNum: convState.turnCounter,
+                    summaryOnly: false,
+                  };
+                  changed = true;
+                }
+
+                if (!isSummaryOnly && convState.injectedLoreUids[m.key] === undefined) {
+                  convState.injectedLoreUids[m.key] = convState.turnCounter;
+                  const estTok =
+                    typeof m.estimatedTokens === 'number' && m.estimatedTokens > 0
+                      ? m.estimatedTokens
+                      : 0;
+                  if (estTok > 0) {
+                    convState.injectedLoreTokens = (convState.injectedLoreTokens || 0) + estTok;
+                  }
+                  changed = true;
+                }
               }
               if (changed) {
                 convState.queriedLoreLog = prevLog.slice(-40);
@@ -2237,9 +2274,23 @@ async function handleTool(req: CallToolRequest) {
                   ? [...convState.queriedReferencesLog]
                   : [];
                 const idx = prevRefs.findIndex((r) => r.relPath === relPath);
+                const newQuery = query?.trim() ? query.trim().slice(0, 60) : '';
+                const existingQuery = idx >= 0 ? (prevRefs[idx].query || '').trim() : '';
+                let mergedQuery = existingQuery;
+                if (newQuery) {
+                  if (!existingQuery) {
+                    mergedQuery = newQuery;
+                  } else {
+                    const parts = existingQuery.split(' / ').map((s) => s.trim()).filter(Boolean);
+                    if (!parts.includes(newQuery)) {
+                      parts.push(newQuery);
+                    }
+                    mergedQuery = parts.join(' / ').slice(0, 90);
+                  }
+                }
                 const rec = {
                   relPath,
-                  ...(query?.trim() ? { query: query.trim().slice(0, 60) } : {}),
+                  ...(mergedQuery ? { query: mergedQuery } : {}),
                   turnNum: convState.turnCounter,
                 };
                 if (idx >= 0) {

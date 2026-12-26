@@ -643,7 +643,7 @@ export interface LatestTurnTranscriptCapture {
 export function readLatestUserStepInfo(
   transcriptPath?: string,
   conversationId?: string,
-): { stepIndex: number; hasStepsAfter: boolean } | null {
+): { stepIndex: number; hasStepsAfter: boolean; rawContent: string } | null {
   const active = readActiveTranscriptRecords(transcriptPath, conversationId, false);
   if (!active || active.activeSteps.length === 0) return null;
   const records = active.activeSteps;
@@ -654,7 +654,8 @@ export function readLatestUserStepInfo(
       const hasStepsAfter = records
         .slice(i + 1)
         .some((r) => r.type === 'PLANNER_RESPONSE' || r.type === 'SYSTEM_MESSAGE' || r.type === 'GENERIC');
-      return { stepIndex, hasStepsAfter };
+      const rawContent = typeof records[i].content === 'string' ? (records[i].content as string) : '';
+      return { stepIndex, hasStepsAfter, rawContent };
     }
   }
   return null;
@@ -1289,21 +1290,23 @@ export function extractOocExcerptsFromTranscript(
       continue;
     }
 
-    const isOocTurn =
-      Boolean(oocMatch && (oocMatch[1] || '').trim()) ||
-      /\/ooc\s+is a \[Slash Command\]:/i.test(raw) ||
-      (inPersistentOoc && !/^\/(compact|sessions|history|rp|rp-open|rp-start)\b/i.test(cmd));
-
-    if (!isOocTurn) continue;
-
-    const userText = oocMatch ? (oocMatch[1] || '').trim() : clean;
-    if (!userText) continue;
-
     const replyParts: string[] = [];
+    let turnAnchorIsOoc = false;
+    let turnAnchorIsTheater = false;
     for (let j = i + 1; j < loaded.activeSteps.length; j++) {
       const next = loaded.activeSteps[j];
       if (next.type === 'USER_INPUT') break;
-      if (
+      if (next.type === 'SYSTEM_MESSAGE' && typeof next.content === 'string') {
+        if (/\[本轮锚点 · (?:持久 OOC 模式|单轮 OOC 讨论)\]/.test(next.content)) {
+          turnAnchorIsOoc = true;
+          if (next.content.includes('[本轮锚点 · 持久 OOC 模式]')) {
+            inPersistentOoc = true;
+          }
+        } else if (next.content.includes('[本轮锚点 · 正文流式模式')) {
+          turnAnchorIsTheater = true;
+          inPersistentOoc = false;
+        }
+      } else if (
         next.type === 'PLANNER_RESPONSE' &&
         typeof next.content === 'string' &&
         !isErroredPlannerResponseStep(next)
@@ -1312,6 +1315,20 @@ export function extractOocExcerptsFromTranscript(
         if (txt && !isBareTurnStub(txt)) replyParts.push(txt);
       }
     }
+
+    const isUtilityCmd = /^\/(compact|sessions|history|rp|rp-open|rp-start|continue|rp-continue)\b/i.test(cmd);
+    const isOocTurn =
+      !isUtilityCmd &&
+      !turnAnchorIsTheater &&
+      (Boolean(oocMatch && (oocMatch[1] || '').trim()) ||
+        /\/ooc\s+is a \[Slash Command\]:/i.test(raw) ||
+        turnAnchorIsOoc ||
+        inPersistentOoc);
+
+    if (!isOocTurn) continue;
+
+    const userText = oocMatch ? (oocMatch[1] || '').trim() : clean;
+    if (!userText) continue;
 
     results.push({
       index: results.length + 1,

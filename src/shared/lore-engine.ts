@@ -8,18 +8,48 @@ import type {
 } from './types.js';
 import { MAX_SAFE_MCP_RECALL_CHARS, tokenizeForRecall } from './recall.js';
 
-const LORE_CJK_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g;
-
 /**
- * CJK-aware conservative token estimator (~0.72 tokens/CJK char, ~0.30 tokens/ASCII char).
+ * CJK- and Markdown-calibrated token estimator aligned with Gemini SentencePiece tokenization
+ * (~0.90/CJK ideograph, ~0.85/CJK punctuation, ~0.32/ASCII alnum, ~0.25/whitespace, ~0.65/symbols).
  */
 export function estimateTextTokens(text: string): number {
   const s = String(text || '');
   if (!s) return 0;
-  const cjkMatches = s.match(LORE_CJK_RE);
-  const cjkCount = cjkMatches ? cjkMatches.length : 0;
-  const otherCount = Math.max(0, s.length - cjkCount);
-  return Math.ceil(cjkCount * 0.72 + otherCount * 0.3);
+  let tokens = 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3400 && code <= 0x4dbf) ||
+      (code >= 0x3040 && code <= 0x30ff) ||
+      (code >= 0xac00 && code <= 0xd7af)
+    ) {
+      tokens += 0.9;
+    } else if (
+      (code >= 0x3000 && code <= 0x303f) ||
+      (code >= 0xff00 && code <= 0xffef) ||
+      code === 0x2014 ||
+      code === 0x2026 ||
+      code === 0x00b7 ||
+      code === 0x201c ||
+      code === 0x201d ||
+      code === 0x2018 ||
+      code === 0x2019
+    ) {
+      tokens += 0.85;
+    } else if (
+      (code >= 0x30 && code <= 0x39) ||
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a)
+    ) {
+      tokens += 0.32;
+    } else if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
+      tokens += 0.25;
+    } else {
+      tokens += 0.65;
+    }
+  }
+  return Math.ceil(tokens);
 }
 
 export interface AnnotatedLoreEntry {
@@ -47,6 +77,8 @@ export interface BudgetedLoreScanResult {
 export interface LoreSearchOptions {
   mode?: 'search' | 'toc' | 'entry';
   query?: string;
+  /** Multiple keywords/phrases to search together in one BM25 hybrid query */
+  queries?: string[];
   entryKey?: string;
   /** Batch entry keys/uids/titles to read in a single call */
   entryKeys?: string[];
@@ -63,8 +95,14 @@ export interface LoreSearchResult {
   hasMore: boolean;
   nextOffset?: number;
   nextCharOffset?: number;
-  /** Entries actually returned in this call (for active-arc compaction tracking) */
-  matchedEntries?: Array<{ key: string; comment: string; source: string }>;
+  /** Entries actually returned in this call (for active-arc compaction & dedup tracking) */
+  matchedEntries?: Array<{
+    key: string;
+    comment: string;
+    source: string;
+    estimatedTokens?: number;
+    summaryOnly?: boolean;
+  }>;
   formattedText: string;
 }
 
@@ -227,7 +265,8 @@ function formatTurnCompactForFocusedScan(t: StoryTurn): string {
       parts.push(`${k} ${v}`);
     }
   }
-  if (t.comment) parts.push(t.comment);
+  // Intentionally omit `t.comment`: OOC director commentary often contains meta terms (e.g. 暗骰/规则书名)
+  // that should never trigger in-story worldbook entries.
   return parts.filter(Boolean).join('\n');
 }
 
@@ -241,7 +280,7 @@ function buildScanCorpus(
   const slice = recentTurns.slice(-depth);
   if (scanScope === 'focused') {
     // Focused scan: full prose ONLY for the immediately preceding turn; older turns contribute
-    // userMessage + structured metadata (location/summary/tags/comment) to prevent large-turn false positives.
+    // userMessage + in-story structured metadata (location/summary/outfit/tags) without OOC comment.
     const parts: string[] = [lastUserInput];
     for (let i = 0; i < slice.length; i++) {
       const t = slice[i];
@@ -449,6 +488,12 @@ export function scanTriggeredLoreWithBudget(params: {
 
   const remainingArc = Math.max(0, arcCap - usedArc);
   const effectiveCap = Math.min(turnCap, remainingArc);
+  // Under focused scan, cap indirect history/recursion-only matches (not mentioned in `lastUserInput`)
+  // to prevent long DM prose from triggering a full-turn lore avalanche; overflow spills to 1-line hints.
+  const historyOnlyCap =
+    params.scanScope === 'focused' && Number.isFinite(turnCap)
+      ? Math.min(effectiveCap, Math.max(1200, Math.floor(turnCap * 0.4)))
+      : effectiveCap;
 
   // Rank candidates by priority tier:
   // tier 0: Pass 0 direct input hit
@@ -467,12 +512,17 @@ export function scanTriggeredLoreWithBudget(params: {
   const admitted: TriggeredLoreMatch[] = [];
   const deferred: LoreBudgetDeferredItem[] = [];
   let admittedTokens = 0;
+  let historyAdmittedTokens = 0;
 
   for (const m of prioritized) {
     const est = Math.max(1, estimateTextTokens(`### ${m.entry.comment}\n${m.entry.content}`));
-    if (admittedTokens + est <= effectiveCap) {
+    const isDirect = Boolean(m.directInputHit && m.recursionDepth === 0);
+    const fitsTurnAndArc = admittedTokens + est <= effectiveCap;
+    const fitsHistoryCap = isDirect || historyAdmittedTokens + est <= historyOnlyCap;
+    if (fitsTurnAndArc && fitsHistoryCap) {
       admitted.push(m);
       admittedTokens += est;
+      if (!isDirect) historyAdmittedTokens += est;
     } else {
       deferred.push({
         key: m.key,
@@ -501,26 +551,62 @@ function summarizeLoreContent(content: string, maxLen = 46): string {
 }
 
 /**
- * Detect whether the mounted constant entries already include a hand-crafted
- * Worldbook TOC / Layer-2 navigation map (e.g. referencing `rp_search_lore` with
- * many bulleted index lines), so auto-TOC does not duplicate it.
+ * Return the worldbook/card namespace prefix for a lore entry key
+ * (e.g. `"wb:tts_universe:001"` -> `"wb:tts_universe"`, `"card:c1:u1"` -> `"card:c1"`).
  */
-export function hasHandcraftedLoreToc(constantEntries: AnnotatedLoreEntry[]): boolean {
-  for (const item of constantEntries) {
-    const text = `${item.entry.comment || ''}\n${item.entry.content || ''}`;
-    if (text.length < 600) continue;
-    const mentionsTool = text.includes('rp_search_lore');
-    const mentionsIndex = /(目录|索引|导航|TOC|Index)/i.test(text);
-    const bulletLines = text.split('\n').filter((l) => /^\s*[-*]\s+/.test(l)).length;
-    if (mentionsTool && mentionsIndex && bulletLines >= 6) {
-      return true;
-    }
+export function getLoreSourceGroupKey(entryKey: string): string {
+  const parts = String(entryKey || '').split(':');
+  if (parts.length >= 2 && (parts[0] === 'wb' || parts[0] === 'card')) {
+    return `${parts[0]}:${parts[1]}`;
   }
-  return false;
+  return entryKey;
+}
+
+function isHandcraftedLoreTocEntry(item: AnnotatedLoreEntry): boolean {
+  const text = `${item.entry.comment || ''}\n${item.entry.content || ''}`;
+  if (text.length < 600) return false;
+  const mentionsTool = text.includes('rp_search_lore');
+  const mentionsIndex = /(目录|索引|导航|TOC|Index)/i.test(text);
+  const bullets = text.split('\n').filter((l) => /^\s*[-*]\s+/.test(l));
+  if (!mentionsTool || !mentionsIndex || bullets.length < 6) return false;
+  // External reference-file maps (e.g. listing `.md` rulebook volumes for `rp_read_reference`)
+  // are NOT worldbook entry TOCs, even if their intro mentions `rp_search_lore`.
+  const mdFileBullets = bullets.filter((l) => /\.(?:md|txt|json)\b/i.test(l)).length;
+  if (text.includes('rp_read_reference') && mdFileBullets >= Math.ceil(bullets.length * 0.5)) {
+    return false;
+  }
+  return true;
 }
 
 /**
- * Build a compact static Worldbook Table-of-Contents (TOC) for non-constant, non-pinned
+ * Detect which individual worldbook/card source groups (`wb:<id>` / `card:<id>`)
+ * already ship their own hand-crafted Worldbook TOC / Layer-2 navigation map, so
+ * auto-TOC skips ONLY those covered worldbooks while still indexing any other
+ * mounted worldbooks that lack a manual TOC.
+ */
+export function getHandcraftedTocSourceGroups(
+  constantEntries: AnnotatedLoreEntry[],
+): Set<string> {
+  const covered = new Set<string>();
+  for (const item of constantEntries) {
+    if (isHandcraftedLoreTocEntry(item)) {
+      covered.add(getLoreSourceGroupKey(item.key));
+    }
+  }
+  return covered;
+}
+
+/**
+ * Detect whether the mounted constant entries already include at least one hand-crafted
+ * Worldbook TOC / Layer-2 navigation map (e.g. referencing `rp_search_lore` with
+ * many bulleted index lines).
+ */
+export function hasHandcraftedLoreToc(constantEntries: AnnotatedLoreEntry[]): boolean {
+  return getHandcraftedTocSourceGroups(constantEntries).size > 0;
+}
+
+/**
+ * Build a compact static Worldbook Table-of-Contents (TOC) for non-constant
  * enabled entries so the model always knows what lore exists and can fetch details via
  * `rp_search_lore` without paying constant-entry token overhead.
  */
@@ -528,13 +614,19 @@ export function buildWorldbookToc(
   allEntries: AnnotatedLoreEntry[],
   opts?: {
     excludeKeys?: Set<string>;
+    excludeSourceGroups?: Set<string>;
     maxChars?: number;
   },
 ): { text: string; listedCount: number; totalDynamicCount: number } {
   const excluded = opts?.excludeKeys ?? new Set<string>();
+  const excludedGroups = opts?.excludeSourceGroups ?? new Set<string>();
   const maxChars = Math.max(400, opts?.maxChars ?? 4200);
   const dynamicEntries = allEntries.filter(
-    (item) => item.entry.enabled && !item.entry.constant && !excluded.has(item.key),
+    (item) =>
+      item.entry.enabled &&
+      !item.entry.constant &&
+      !excluded.has(item.key) &&
+      !excludedGroups.has(getLoreSourceGroupKey(item.key)),
   );
   if (dynamicEntries.length === 0) {
     return { text: '', listedCount: 0, totalDynamicCount: 0 };
@@ -648,7 +740,11 @@ export function searchLoreEntriesHybrid(
   allEntries: AnnotatedLoreEntry[],
   opts: LoreSearchOptions = {},
 ): LoreSearchResult {
-  const query = String(opts.query || '').trim();
+  const mergedQueries = [
+    typeof opts.query === 'string' ? opts.query.trim() : '',
+    ...(Array.isArray(opts.queries) ? opts.queries.map((q) => String(q || '').trim()) : []),
+  ].filter(Boolean);
+  const query = Array.from(new Set(mergedQueries)).join(' | ');
   const entryKey = String(opts.entryKey || '').trim();
   const requestedKeys = Array.from(
     new Set(
@@ -711,6 +807,8 @@ export function searchLoreEntriesHybrid(
             key: target.key,
             comment: target.entry.comment || target.entry.uid,
             source: target.source,
+            estimatedTokens: estimateTextTokens(sliceText),
+            summaryOnly: false,
           },
         ],
         formattedText: out,
@@ -746,7 +844,13 @@ export function searchLoreEntriesHybrid(
     const effectiveBudget = Math.max(240, maxChars - footerReserve);
     const sep = '\n\n---\n\n';
     const blocks: string[] = [];
-    const shownEntries: Array<{ key: string; comment: string; source: string }> = [];
+    const shownEntries: Array<{
+      key: string;
+      comment: string;
+      source: string;
+      estimatedTokens?: number;
+      summaryOnly?: boolean;
+    }> = [];
     const truncatedHints: string[] = [];
     const overflowKeys: string[] = [];
     let used = 0;
@@ -780,6 +884,8 @@ export function searchLoreEntriesHybrid(
           key: item.key,
           comment: item.entry.comment || item.entry.uid,
           source: item.source,
+          estimatedTokens: estimateTextTokens(fullBlock),
+          summaryOnly: false,
         });
       } else {
         const bodyBudget = Math.max(80, fairLimit - header.length - 20);
@@ -791,6 +897,8 @@ export function searchLoreEntriesHybrid(
           key: item.key,
           comment: item.entry.comment || item.entry.uid,
           source: item.source,
+          estimatedTokens: estimateTextTokens(snippet),
+          summaryOnly: false,
         });
         truncatedHints.push(`\`${item.key}\` 从 charOffset=${end} 续读`);
       }
@@ -1006,7 +1114,13 @@ export function searchLoreEntriesHybrid(
 
   const page = scored.slice(offset, offset + limit);
   const blocks: string[] = [];
-  const shownEntries: Array<{ key: string; comment: string; source: string }> = [];
+  const shownEntries: Array<{
+    key: string;
+    comment: string;
+    source: string;
+    estimatedTokens?: number;
+    summaryOnly?: boolean;
+  }> = [];
   let used = 0;
   const sep = summaryOnly ? '\n' : '\n\n---\n\n';
   const footerReserve = 120;
@@ -1044,17 +1158,22 @@ export function searchLoreEntriesHybrid(
         key: item.key,
         comment: e.comment || e.uid,
         source: item.source,
+        estimatedTokens: summaryOnly ? 0 : estimateTextTokens(formatted),
+        summaryOnly,
       });
     } else if (blocks.length === 0) {
       const header = `### ${e.comment || e.uid} [\`${item.key}\` | keys: ${e.keys.join(', ') || '常驻'}]\n`;
       const bodyBudget = Math.max(80, effectiveBudget - header.length);
       const windowed = sliceAroundBestQueryWindow(e.content, queryPhrases, queryTokens, bodyBudget);
-      blocks.push(`${header}${windowed.text}`);
+      const blockText = `${header}${windowed.text}`;
+      blocks.push(blockText);
       used = blocks[0].length;
       shownEntries.push({
         key: item.key,
         comment: e.comment || e.uid,
         source: item.source,
+        estimatedTokens: summaryOnly ? 0 : estimateTextTokens(blockText),
+        summaryOnly,
       });
       if (windowed.truncated && windowed.endOffset < e.content.length) {
         nextCharOffset = windowed.endOffset;
