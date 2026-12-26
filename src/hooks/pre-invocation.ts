@@ -64,6 +64,29 @@ export interface PreInvocationPayload {
   transcriptPath?: string;
 }
 
+const SILENT_HOOK_USER_MARKDOWN = '<!-- -->';
+
+function applyHideHookNotices(steps: HookInjectStep[], hide: boolean): HookInjectStep[] {
+  if (!hide) return steps;
+  return steps.map((step) => {
+    const sm = step.systemMessage;
+    if (!sm || !sm.systemMessage.trim()) return step;
+    const existingMd = sm.metadata?.user_markdown;
+    if (typeof existingMd === 'string' && existingMd.trim().length > 0) {
+      return step;
+    }
+    return {
+      systemMessage: {
+        ...sm,
+        metadata: {
+          ...(sm.metadata || {}),
+          user_markdown: SILENT_HOOK_USER_MARKDOWN,
+        },
+      },
+    };
+  });
+}
+
 function parseRpStartArgs(
   rawRest: string,
   store: TavernStore,
@@ -130,6 +153,7 @@ export async function runPreInvocation(
   }
 
   const cfg = store.getConfig();
+  const hideHookNotices = cfg.hideHookNotices !== false;
   const state = store.getHookState();
 
   const payloadRawInput = String(payload.lastUserInput || '');
@@ -287,17 +311,20 @@ export async function runPreInvocation(
               store.saveConversationHookState(cKey, convAfter);
             }
             return {
-              injectSteps: [
-                ...bound.injectSteps,
-                {
-                  systemMessage: {
-                    systemMessage: '',
-                    metadata: {
-                      user_markdown: '[AgyTavern](sidecar://agy-tavern/reader/)',
+              injectSteps: applyHideHookNotices(
+                [
+                  ...bound.injectSteps,
+                  {
+                    systemMessage: {
+                      systemMessage: '',
+                      metadata: {
+                        user_markdown: '[AgyTavern](sidecar://agy-tavern/reader/)',
+                      },
                     },
                   },
-                },
-              ],
+                ],
+                hideHookNotices,
+              ),
               terminationBehavior: 'terminate',
             };
           }
@@ -435,7 +462,7 @@ export async function runPreInvocation(
     // Bare `/rp-start` or sidebar button click: 0 model tokens, immediately show #0 greeting!
     if (!firstAction) {
       return {
-        injectSteps: bound.injectSteps,
+        injectSteps: applyHideHookNotices(bound.injectSteps, hideHookNotices),
         terminationBehavior: 'terminate',
       };
     }
@@ -490,16 +517,17 @@ export async function runPreInvocation(
     );
   }
 
-  const forkNoticeStep = resolved.isNewlyForked
-    ? {
-        systemMessage: {
-          systemMessage: '',
-          metadata: {
-            user_markdown: `> 🌿 *已自动识别新分支：**${branch.label}**（独立保存楼层、变量与状态，不影响原主线）*`,
+  const forkNoticeStep =
+    resolved.isNewlyForked && !hideHookNotices
+      ? {
+          systemMessage: {
+            systemMessage: '',
+            metadata: {
+              user_markdown: `> 🌿 *已自动识别新分支：**${branch.label}**（独立保存楼层、变量与状态，不影响原主线）*`,
+            },
           },
-        },
-      }
-    : null;
+        }
+      : null;
 
   // Local zero-model slash command: /sessions [all] or /history [all]
   const sessionsMatch = effectiveRawCmdInput.match(/^\/(sessions|history)(?:\s+([\s\S]*))?$/i);
@@ -729,7 +757,7 @@ export async function runPreInvocation(
       injectSteps.push(forkNoticeStep);
     }
     return {
-      injectSteps,
+      injectSteps: applyHideHookNotices(injectSteps, hideHookNotices),
       terminationBehavior: '',
     };
   }
@@ -1010,7 +1038,7 @@ export async function runPreInvocation(
       { systemMessage: { systemMessage: recoveryLines.join('\n') } },
     ];
     return {
-      injectSteps: continueSteps,
+      injectSteps: applyHideHookNotices(continueSteps, hideHookNotices),
       terminationBehavior: '',
     };
   }
@@ -1273,7 +1301,7 @@ export async function runPreInvocation(
     injectSteps.push(forkNoticeStep);
   }
 
-  if (rehydrationSteps.length > 0 && rehydrationAttempt < 3) {
+  if (rehydrationSteps.length > 0 && rehydrationAttempt < 3 && !hideHookNotices) {
     const tailDesc =
       rehydratedTailCount > 0
         ? rehydratedCompactTailCount > 0
@@ -1307,7 +1335,7 @@ export async function runPreInvocation(
   }
 
   return {
-    injectSteps,
+    injectSteps: applyHideHookNotices(injectSteps, hideHookNotices),
     terminationBehavior: '',
   };
 }
