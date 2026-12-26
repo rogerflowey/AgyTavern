@@ -25,9 +25,12 @@ import {
 } from './lore-engine.js';
 import { CHECKPOINT_REHYDRATION_MARKER } from './telemetry.js';
 import {
+  formatDirectorNotesForRehydration,
   formatPersistedPanelsForRehydration,
+  readDirectorNotesFromVars,
   readPersistedPanelsFromVars,
 } from './panel-ledger.js';
+import type { ReferenceFileInfo } from './reference-reader.js';
 
 export const SIX_DIM_ARCHIVE_TEMPLATE = [
   '【世界观基线、OOC 协商共识与 Taste 约束】（长期常驻，只做冲突覆写与增量合并，严禁抽象稀释）',
@@ -377,6 +380,7 @@ export function buildSessionStartSections(params: {
   handoffTail: HandoffTailTurn[];
   campaignVars?: Record<string, unknown>;
   tasteAnchors?: string;
+  referenceFiles?: ReferenceFileInfo[];
   outputMode?: OutputMode;
   branch?: CampaignBranch | null;
   includeOpeningGreeting?: boolean;
@@ -395,6 +399,7 @@ export function buildSessionStartSections(params: {
     handoffTail,
     campaignVars,
     tasteAnchors,
+    referenceFiles,
     branch,
     includeOpeningGreeting = true,
   } = params;
@@ -450,10 +455,10 @@ export function buildSessionStartSections(params: {
       '【当前输出通道：主对话框逐字流式（最高优先级，覆盖旧酒馆 XML/JSON 标签要求）】',
       '- 正文模式下，请直接在主聊天框逐字流式输出**纯净自然排版**的主剧情正文，**严禁输出 `<game>`、`</game>`、`<options>`、`<comment>` 等旧酒馆 XML 外壳标签**，也不要把正文隐藏到工具参数里。',
       ...(params.host === 'codex' ? [
-        '- 在同一条可见消息中写完正文，随即调用一次 `rp_commit_turn` 提交选项、摘要、标签和面板等元数据。不要重复传入正文或玩家输入。持久面板首次提交 key 和 persist，之后只提交 panelPatches。',
+        '- 在同一条可见消息中写完正文，随即调用一次 `rp_commit_turn` 提交选项、摘要、标签和面板等元数据。不要重复传入正文或玩家输入。持久面板首次提交 key 和 persist，之后只提交 panelPatches；若对后续走向节奏或未挑明的暗线有私密打算，可随手记入 `directorNotes`（对玩家不可见，无变化省略）。',
         '- 归档成功即结束本轮，无需额外回复。归档失败时如实告知玩家。',
       ] : [
-        '- 正文写完后，**必须在同一次响应内立即附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（按当前预设契约按需填写 `options`、`comment`、`status`、`tags`、`panels`/`panelPatches` 等，**无需重复传入 `game`**；长期账本/人物面板首轮带 `key` + `persist: true` 传一次完整内容，后续无变化直接省略自动继承，局部变动仅用 `panelPatches` 增量更新；**严禁先输出“本轮正文已完成，以下提交元数据”等预告语后停下不调工具**），以在正文下方渲染选项与状态底栏。',
+        '- 正文写完后，**必须在同一次响应内立即附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（按当前预设契约按需填写 `options`、`comment`、`status`、`tags`、`panels`/`panelPatches` 等，**无需重复传入 `game`**；长期账本/人物面板首轮带 `key` + `persist: true` 传一次完整内容，后续无变化直接省略自动继承，局部变动仅用 `panelPatches` 增量更新；若对后续节奏走向或场外暗线有新打算，可随手记入对玩家隐藏的 `directorNotes` 私密便签，无变化直接省略；**严禁先输出“本轮正文已完成，以下提交元数据”等预告语后停下不调工具**），以在正文下方渲染选项与状态底栏。',
         '- 工具返回后，**仅输出单个 `✦` 结束本轮**（不要再输出任何文字、总结或道歉）。',
       ]),
       '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
@@ -522,6 +527,22 @@ export function buildSessionStartSections(params: {
     }
   }
 
+  if (referenceFiles && referenceFiles.length > 0) {
+    const refLines = referenceFiles.slice(0, 20).map((f) => {
+      const kb = Math.max(0.1, f.sizeBytes / 1024).toFixed(1);
+      return `- \`${f.relPath}\` [${kb} KB]`;
+    });
+    if (referenceFiles.length > 20) {
+      refLines.push(
+        `- _…其余 ${referenceFiles.length - 20} 份参考文件可调用 \`rp_read_reference({ action: "list" })\` 查看。_`,
+      );
+    }
+    sections.push(
+      '## 外部参考资料目录（可按需静默调用 `rp_read_reference` 浏览大纲或检索章节）\n' +
+        refLines.join('\n'),
+    );
+  }
+
   if (archiveMarkdown.trim()) {
     sections.push(
       `## 活态导演压缩档案（截至第 ${Math.max(1, effectiveCompactions || effectiveArc - 1)} 次压缩归档）\n` +
@@ -550,6 +571,14 @@ export function buildSessionStartSections(params: {
     const renderedPersisted = formatPersistedPanelsForRehydration(persistedPanels);
     if (renderedPersisted) {
       sections.push(renderedPersisted);
+    }
+  }
+
+  const directorNotes = readDirectorNotesFromVars(campaignVars);
+  if (directorNotes) {
+    const renderedDirectorNotes = formatDirectorNotesForRehydration(sub(directorNotes));
+    if (renderedDirectorNotes) {
+      sections.push(renderedDirectorNotes);
     }
   }
 
@@ -643,6 +672,7 @@ export function buildSessionStartBundle(params: {
   handoffTail: HandoffTailTurn[];
   campaignVars?: Record<string, unknown>;
   tasteAnchors?: string;
+  referenceFiles?: ReferenceFileInfo[];
   outputMode?: OutputMode;
 }): {
   chunks: string[];
@@ -1140,6 +1170,7 @@ export function buildPostCheckpointRehydrationSections(params: {
   arcTurns: StoryTurn[];
   campaignVars?: Record<string, unknown>;
   tasteAnchors?: string;
+  referenceFiles?: ReferenceFileInfo[];
   outputMode?: OutputMode;
   branch?: CampaignBranch | null;
   checkpointStepIndex: number;
@@ -1205,7 +1236,7 @@ export function buildPostCheckpointRehydrationSections(params: {
       CHECKPOINT_REHYDRATION_MARKER,
       params.host === 'codex'
         ? '以下为当前分支的完整设定与最近原文。结合先前共识和最新玩家要求衔接，保留 OOC 与剧场的区别。'
-        : `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。以下为一次性原样重注的完整静态设定（角色卡、预设规范、常驻世界书、持久化状态面板）与${tailSummaryText}，请与上方 \`<CONTEXT_SUMMARY>\` 中的态势简报及已涉及设定条目索引无缝衔接。更早楼层原句、未展开世界书词条或已折叠面板均完整保存在磁盘，不确定细节时鼓励落笔前静默调 \`rp_search_lore\` / \`rp_recall_floors\` 查证。${
+        : `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。以下为一次性原样重注的完整静态设定（角色卡、预设规范、常驻世界书、持久化状态面板与导演幕后手记）与${tailSummaryText}，请与上方 \`<CONTEXT_SUMMARY>\` 中的态势简报及已涉及设定条目索引无缝衔接。更早楼层原句、未展开世界书词条或已折叠面板均完整保存在磁盘，不确定细节时鼓励落笔前静默调 \`rp_search_lore\` / \`rp_recall_floors\` / \`rp_read_reference\` 查证。${
             wasTrimmed
               ? '（注：为适配宿主 Hook 单次体积上限，本次重注已自动精简较早尾部原文或超长静态段落。）'
               : ''
@@ -1224,6 +1255,7 @@ export function buildPostCheckpointRehydrationSections(params: {
       handoffTail: [],
       campaignVars: params.campaignVars,
       tasteAnchors: params.tasteAnchors,
+      referenceFiles: params.referenceFiles,
       outputMode: params.outputMode,
       branch: params.branch,
       includeOpeningGreeting: false,
@@ -1263,6 +1295,7 @@ export function buildPostCheckpointRehydrationSections(params: {
     handoffTail: effectiveTail,
     campaignVars: params.campaignVars,
     tasteAnchors: params.tasteAnchors,
+    referenceFiles: params.referenceFiles,
     outputMode: params.outputMode,
     branch: params.branch,
     includeOpeningGreeting: effectiveTail.length === 0,

@@ -5,6 +5,12 @@ import type { PanelPatch, PanelPriority, PersistedPanelRecord, StoryPanel, Story
  *  rehydrated into readable Markdown after `/compact`). */
 export const PERSISTED_PANELS_VAR_KEY = '_persistedPanels';
 
+/** Internal `_`-prefixed branch var key for the director's private freeform backstage notes
+ *  (never rendered in Reader/TurnBar UI, snapshotted per turn & rolled back on Fork/Revert,
+ *  and rehydrated into SessionStart / post-`/compact` bundles). */
+export const DIRECTOR_NOTES_VAR_KEY = '_directorNotes';
+export const MAX_DIRECTOR_NOTES_CHARS = 4000;
+
 const CORE_PANEL_RE =
   /(canon|entity|character|ledger|inventory|threads|relationship|info_gap|fact|world_rule|quest|档案|账本|关系网|道具|契约|伏笔|信息差|人物|红线|法则|设定)/i;
 const LOW_PANEL_RE = /(hud|decor|theme|css|banner|fx|widget|装饰|外观|背景|立绘)/i;
@@ -745,5 +751,25 @@ export function formatPersistedPanelsForRehydration(
   return (
     '## 当前持久化状态面板快照（Persisted Panels · 后续楼层自动继承，仅变更项传 `panelPatches`）\n' +
     blocks.join('\n\n')
+  );
+}
+
+export function readDirectorNotesFromVars(vars?: Record<string, unknown>): string {
+  if (!vars || typeof vars !== 'object' || Array.isArray(vars)) return '';
+  const raw = vars[DIRECTOR_NOTES_VAR_KEY];
+  if (typeof raw !== 'string') return '';
+  return raw.trim();
+}
+
+export function formatDirectorNotesForRehydration(notes: string): string {
+  const clean = String(notes || '').trim();
+  if (!clean) return '';
+  const bounded =
+    clean.length > MAX_DIRECTOR_NOTES_CHARS
+      ? `${clean.slice(0, MAX_DIRECTOR_NOTES_CHARS)}\n…[手记超长部分已截断]`
+      : clean;
+  return (
+    '## 导演幕后手记（仅导演可见，未向玩家公开 · 后续楼层自动继承，有新打算时通过 `rp_commit_turn` 的 `directorNotes` 更新）\n' +
+    bounded
   );
 }

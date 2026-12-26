@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import type { TavernStore } from './storage.js';
 import {
   buildSessionStartSections,
   splitIntoHookChunks,
   substituteBasicMacros,
 } from './prompt-engine.js';
+import { listReferenceFiles } from './reference-reader.js';
 import { runSessionStartProcessor } from './processor.js';
 import { listAvailableExtensions } from './extensions.js';
 import { buildBranchTreeSummaries, formatBranchLabel } from './branch-engine.js';
@@ -410,6 +412,8 @@ export async function bindConversationAndBuildSessionStart(params: {
           presetId: preset?.id || campaign.presetId || cfg.activePresetId,
         });
 
+  const referenceFiles = listReferenceFiles(path.join(store.dataDir, 'references'));
+
   const built = buildSessionStartSections({
     campaign,
     card,
@@ -419,6 +423,7 @@ export async function bindConversationAndBuildSessionStart(params: {
     handoffTail,
     campaignVars,
     tasteAnchors,
+    referenceFiles,
     outputMode: 'chat_inline',
     branch: targetBranch,
   });

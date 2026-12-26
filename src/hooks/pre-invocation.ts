@@ -1,4 +1,6 @@
+import path from 'node:path';
 import { TavernStore } from '../shared/storage.js';
+import { listReferenceFiles } from '../shared/reference-reader.js';
 import {
   buildNativeCompactionPreGuide,
   buildPostCheckpointRehydrationSections,
@@ -788,6 +790,7 @@ export async function runPreInvocation(
             cardId: card?.id || campaign.cardId,
             presetId: preset?.id || campaign.presetId || store.getConfig().activePresetId,
           });
+    const referenceFiles = listReferenceFiles(path.join(store.dataDir, 'references'));
     const rehydration = buildPostCheckpointRehydrationSections({
       campaign,
       card,
@@ -798,6 +801,7 @@ export async function runPreInvocation(
       arcTurns,
       campaignVars,
       tasteAnchors,
+      referenceFiles,
       outputMode: 'chat_inline',
       branch,
       checkpointStepIndex: cpStep,

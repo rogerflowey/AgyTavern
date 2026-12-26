@@ -12,6 +12,7 @@ import { runPreTurnProcessor, runSessionStartProcessor } from '../shared/process
 import { runExtensionsSlashCommand } from '../shared/extensions.js';
 import { resolveCampaignCgPolicy, shouldAutoTriggerCg } from '../shared/cg-engine.js';
 import { stripLeadingMentionsForCommand } from '../shared/telemetry.js';
+import { listReferenceFiles } from '../shared/reference-reader.js';
 import type { TavernStore } from '../shared/storage.js';
 
 const eventSchema = z.object({
@@ -47,6 +48,7 @@ function startup(store: TavernStore, session: CodexSession, common: ReturnType<t
     archiveMarkdown:store.getArchive(campaign.id,branch.id),
     handoffTail:store.getHandoffTail(campaign.id,branch.id),
     campaignVars:store.getCampaignVars(campaign.id,branch.id),
+    referenceFiles: listReferenceFiles(path.join(store.dataDir, 'references')),
     tasteAnchors:
       campaign.injectTasteAnchors === false
         ? ''

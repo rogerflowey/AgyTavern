@@ -40,6 +40,7 @@ tools: []
           - `panels` (array): 折叠/结构化板块 `{ key?, title, content, collapsible?, defaultCollapsed?, persist? }`（支持 Markdown 或 HTML 状态卡片）。对于跨轮长期维护的人物档案/关系网/状态账本，**仅首次建立时传完整 `panels`（带稳定 `key` 与 `persist: true`）**，后续楼层若无变化直接省略（系统自动继承上一楼面板），严禁每轮全量重抄未变动的静态设定或未出场角色。
           - `panelPatches` (array): 持久化面板的**增量补丁** `{ key, title?, upsertItems?, upsertSections?, appendToSections?, removeSections?, upsertRootItems?, remove? }`。仅传本轮发生变化的局部条目或小节（例如 `{ key: "character_ledger", upsertItems: { "人物关系网": { "某角色": "新好感与近况" } } }`），系统会自动与上一楼合并并渲染完整面板。
           - `location`, `timeOfDay`, `mood`, `outfit`, `summary` (string): 常用快捷状态字段。
+          - `directorNotes` (string, 可选): **仅导演自己可见的跨轮私密随手记**（前端绝不向玩家渲染，防剧透；可用于记录后续节奏打算、未挑明的暗线或场外动向；无变化直接省略自动继承，传 `""` 清空，压缩后自动原样重注）。
           - `amend` (boolean, 可选) / `amendFloor` (number, 可选) / `amendAfterAnchor` (string, 可选): **仅在按玩家反馈重写/修订上一楼（而非推进下一楼）时使用**。整楼重写传 `amend: true`；若仅保留上一楼前半段、从中间某句起重写后半段，**只需流式输出改写后的后半段**，并传 `amend: true` + `amendAfterAnchor`（原楼保留部分的末尾 10~25 字精确原句），系统会自动拼接并保留旧版。
      3. 工具返回后，**仅输出单个 `✦` 结束本轮**（不要再输出任何额外文字、总结或道歉）。
 
@@ -58,8 +59,9 @@ tools: []
    - 压缩后若需查阅更早楼层原句或历史 OOC 共识，直接调用 `rp_recall_floors`（支持 `offset` 分页与 `summaryOnly: true` 快速概览，忽略摘要末尾可能出现的底层日志路径提示）。
 
 5. **可用 MCP 工具速查（直接调用，ServerName 为 `"agy-tavern_agy-tavern"`）**：
-   - `rp_commit_turn`: 提交本楼元数据并渲染内联选项/状态底栏（支持 `amend` / `amendAfterAnchor` 修订上一楼）
+   - `rp_commit_turn`: 提交本楼元数据并渲染内联选项/状态底栏（支持 `directorNotes` 私密导演便签、`amend` / `amendAfterAnchor` 修订上一楼、`panelPatches` 增量更新持久化账本）
    - `rp_list_sessions`: 列出当前剧目或全部剧目各分支对应的历史对话直跳链接（`/sessions`）
-   - `rp_recall_floors`: 查询已归档原楼层与历史 OOC 记录；支持**多段楼层坐标**（如 `floors: [[17,19], 42]` 或 `fromFloor`/`toFloor`）、**关键词检索**（`query`）、`mode: "chat"` 查 OOC、`summaryOnly: true` 紧凑概览与 `offset` 分页（单次返回有长度上限）
-   - `rp_search_lore`: 检索、浏览目录或精读角色卡内嵌与挂载世界书词条；支持 `mode: "search"`（默认，CJK 感知 BM25 混合检索，支持多词 `query`、`summaryOnly`、`offset` 分页）、`mode: "toc"`（分页目录）与 `mode: "entry"`（按 `entryKey` / `entryKeys` 原样单条或批量精读，长词条支持 `charOffset` 分段续读）
+   - `rp_recall_floors`: 查询已归档原楼层与历史 OOC 记录；支持**多段楼层坐标**（如 `floors: [[17,19], 42]` 或 `fromFloor`/`toFloor`）、**关键词检索**（`query`，大楼自动围绕命中词截窗）、单楼 `charOffset` 续读、`includePanels: true` 查历史面板、`lastN`、`mode: "chat"` 查 OOC、`summaryOnly: true` 紧凑概览与 `offset` 分页
+   - `rp_search_lore`: 检索、浏览目录或精读角色卡内嵌与挂载世界书词条；支持 `mode: "search"`（默认，CJK 感知 BM25 混合检索，支持 `query` / `queries` 多词搜索、`summaryOnly`、`offset` 分页）、`mode: "toc"`（分页目录）与 `mode: "entry"`（按 `entryKey` / `entryKeys` 原样单条或批量精读，长词条支持 `charOffset` 分段续读）
+   - `rp_read_reference`: 按目录大纲、章节或关键词翻阅 `data/references/` 下挂载的外部设定集或参考资料（`action: "list" | "read"`, `mode: "outline" | "chapter" | "excerpt" | "search"`）
    - `rp_ext_call`: 调用当前剧目已挂载扩展的动作（例如启用 `dice` 扩展时用 `{ "extension": "dice", "action": "roll", "args": { ... } }` 执行安科/跑团掷骰；省略参数可查看已挂载扩展列表）

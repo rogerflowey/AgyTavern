@@ -76,8 +76,11 @@ import {
   validateDataDirectory,
 } from '../shared/data-guard.js';
 import {
+  DIRECTOR_NOTES_VAR_KEY,
+  MAX_DIRECTOR_NOTES_CHARS,
   normalizePanelPatchesInput,
   PERSISTED_PANELS_VAR_KEY,
+  readDirectorNotesFromVars,
   readPersistedPanelsFromVars,
   resolveCommitPanelsAndPersistedState,
 } from '../shared/panel-ledger.js';
@@ -623,6 +626,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           mood: { type: 'string' },
           outfit: { type: 'string' },
           summary: { type: 'string', description: 'Optional 1-line summary of what happened this floor.' },
+          directorNotes: {
+            type: 'string',
+            description:
+              'Optional private backstage scratchpad for your own future pacing/direction notes, unrevealed hooks, or off-screen dynamics (never rendered to the player; omit when unchanged to carry forward automatically, pass "" to clear).',
+          },
           cgCue: {
             type: 'object',
             description:
@@ -1383,6 +1391,31 @@ async function handleTool(req: CallToolRequest) {
             { [PERSISTED_PANELS_VAR_KEY]: resolvedPanels.nextPersisted },
             branch.id,
           );
+        }
+
+        // Persist private backstage `directorNotes` in `_directorNotes` (omitted = inherit, "" or null = clear)
+        const hasExplicitDirectorNotes =
+          typeof args.directorNotes === 'string' || args.directorNotes === null;
+        if (hasExplicitDirectorNotes) {
+          const cleanedDirectorNotes =
+            typeof args.directorNotes === 'string'
+              ? args.directorNotes.trim().slice(0, MAX_DIRECTOR_NOTES_CHARS)
+              : '';
+          store.mergeCampaignVars(
+            camp.id,
+            { [DIRECTOR_NOTES_VAR_KEY]: cleanedDirectorNotes },
+            branch.id,
+          );
+        } else if (amendTarget?.varsSnapshot && DIRECTOR_NOTES_VAR_KEY in amendTarget.varsSnapshot) {
+          const snapshotNotes = readDirectorNotesFromVars(amendTarget.varsSnapshot);
+          const currentNotes = readDirectorNotesFromVars(reconciledCommit.vars);
+          if (snapshotNotes !== currentNotes) {
+            store.mergeCampaignVars(
+              camp.id,
+              { [DIRECTOR_NOTES_VAR_KEY]: snapshotNotes },
+              branch.id,
+            );
+          }
         }
 
         const baseDraft = {
