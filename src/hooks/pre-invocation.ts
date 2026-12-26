@@ -50,6 +50,11 @@ import {
   clearInflightStateWrite,
   clearRecentTurnCommit,
 } from '../shared/state-sync-barrier.js';
+import {
+  drainPendingConversationTitleUpdates,
+  formatCampaignConversationTitle,
+  requestConversationTitleSync,
+} from '../shared/conversation-title.js';
 import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
 
 export interface PreInvocationPayload {
@@ -182,6 +187,7 @@ export async function runPreInvocation(
           }
           store.saveConversationHookState(convId, prevConv);
         }
+        await drainPendingConversationTitleUpdates(store);
         return wrapRpSubcommandStep(subRes);
       }
     }
@@ -475,6 +481,14 @@ export async function runPreInvocation(
     effectiveStartAction !== null ? effectiveStartAction : input;
   const hasOocSlashChip =
     effectiveStartAction === null && /\/ooc\s+is a \[Slash Command\]:/i.test(rawInput);
+
+  if (resolved.isNewlyForked && payload.conversationId) {
+    await requestConversationTitleSync(
+      store,
+      payload.conversationId,
+      formatCampaignConversationTitle(campaign, branch),
+    );
+  }
 
   const forkNoticeStep = resolved.isNewlyForked
     ? {

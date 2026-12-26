@@ -26,6 +26,11 @@ import {
   isSessionStartLostAfterRewind,
   readTranscriptTelemetry,
 } from './telemetry.js';
+import {
+  enqueueConversationTitleUpdate,
+  formatCampaignConversationTitle,
+  requestConversationTitleSync,
+} from './conversation-title.js';
 import type { CampaignBranch, CampaignMeta } from './types.js';
 
 export interface HookInjectStep {
@@ -351,6 +356,11 @@ export function preBindConversationToCampaign(params: {
     transcriptPath: effTranscriptPath,
     updatedAt: now,
   });
+  enqueueConversationTitleUpdate(
+    store,
+    convId,
+    formatCampaignConversationTitle(campaign, targetBranch),
+  );
 
   return { ok: true, campaign, branch: targetBranch, reboundFromCampaignId };
 }
@@ -545,6 +555,11 @@ export async function bindConversationAndBuildSessionStart(params: {
       updatedAt: new Date().toISOString(),
       ...(preserveActiveConfig ? { inFlight: true } : {}),
     });
+    await requestConversationTitleSync(
+      store,
+      conversationId,
+      formatCampaignConversationTitle(campaign, targetBranch),
+    );
   }
 
   if (chunks.length === 0) {
