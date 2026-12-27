@@ -132,6 +132,8 @@ export async function runPreToolUse(
     branch: resolved.branch,
     call: nativeCall,
     cwd: payload.cwd,
+    conversationId: convId,
+    transcriptPath: payload.transcriptPath || resolved.branch.transcriptPath,
   });
 
   if (verdict.decision !== 'allow') {

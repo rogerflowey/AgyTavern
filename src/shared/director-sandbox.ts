@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   branchHistoryDir,
@@ -48,6 +49,100 @@ export const DIRECTOR_BLOCKED_MCP_TOOLS = new Set([
 ]);
 
 const ALLOWED_WRITE_EXT_RE = /\.(?:md|txt|json|html|yaml|yml)$/i;
+const SAFE_CONV_ID_RE = /^[A-Za-z0-9_-]{6,128}$/;
+const OWN_STEP_OUTPUT_REL_RE = /^\d+\/output\.txt$/;
+
+function collectAllowedPluginSkillDirs(store: TavernStore): string[] {
+  const rawCandidates = [
+    path.join(store.rootDir, 'plugin', 'skills'),
+    path.join(store.rootDir, '.plugin-dist', 'agy-tavern', 'skills'),
+    path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-tavern', 'skills'),
+  ];
+  const entryScript = process.argv[1];
+  if (entryScript) {
+    try {
+      const realScript = realPathOrResolved(entryScript);
+      const pluginRootCandidate = path.resolve(path.dirname(realScript), '..', '..');
+      if (
+        fs.existsSync(path.join(pluginRootCandidate, 'agents', 'rp-director.md')) ||
+        fs.existsSync(path.join(pluginRootCandidate, 'plugin.json')) ||
+        fs.existsSync(path.join(pluginRootCandidate, '.claude-plugin'))
+      ) {
+        rawCandidates.push(path.join(pluginRootCandidate, 'skills'));
+      }
+    } catch {
+      // ignore invalid argv[1]
+    }
+  }
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const dir of rawCandidates) {
+    if (!fs.existsSync(dir)) continue;
+    const real = realPathOrResolved(dir);
+    if (!seen.has(real)) {
+      seen.add(real);
+      out.push(real);
+    }
+  }
+  return out;
+}
+
+function isAllowedPluginSkillRead(store: TavernStore, realTarget: string): boolean {
+  if (!/\.md$/i.test(realTarget)) return false;
+  for (const skillDir of collectAllowedPluginSkillDirs(store)) {
+    if (
+      isPathInside(skillDir, realTarget) &&
+      !hasHiddenPathSegmentRelative(skillDir, realTarget)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAllowedOwnStepOutputRead(
+  realTarget: string,
+  conversationId?: string,
+  transcriptPath?: string,
+): boolean {
+  const convId = (conversationId || '').trim();
+  if (!convId || !SAFE_CONV_ID_RE.test(convId)) return false;
+
+  const candidateStepsDirs: string[] = [];
+  if (transcriptPath && transcriptPath.trim()) {
+    try {
+      const realTr = realPathOrResolved(transcriptPath);
+      const logsDir = path.dirname(realTr);
+      const sysGenDir = path.dirname(logsDir);
+      const convBrainDir = path.dirname(sysGenDir);
+      if (
+        path.basename(logsDir) === 'logs' &&
+        path.basename(sysGenDir) === '.system_generated' &&
+        path.basename(convBrainDir) === convId
+      ) {
+        candidateStepsDirs.push(path.join(sysGenDir, 'steps'));
+      }
+    } catch {
+      // ignore invalid transcriptPath
+    }
+  }
+  const home = os.homedir();
+  candidateStepsDirs.push(
+    path.join(home, '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'steps'),
+    path.join(home, '.gemini', 'antigravity-cli', 'brain', convId, '.system_generated', 'steps'),
+  );
+
+  for (const dir of candidateStepsDirs) {
+    const realStepsDir = realPathOrResolved(dir);
+    if (!isPathInside(realStepsDir, realTarget)) continue;
+    const rel = path.relative(realStepsDir, realTarget).split(path.sep).join('/');
+    if (OWN_STEP_OUTPUT_REL_RE.test(rel)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function parseArgsObject(raw: unknown): Record<string, unknown> {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
@@ -166,8 +261,10 @@ export function evaluateDirectorFileAccess(params: {
   call: ParsedNativeFileToolCall;
   cwd?: string;
   clearance?: BranchClearanceState | null;
+  conversationId?: string;
+  transcriptPath?: string;
 }): DirectorSandboxDecision {
-  const { store, campaign, branch, call, cwd } = params;
+  const { store, campaign, branch, call, cwd, conversationId, transcriptPath } = params;
 
   if (!call.rawPath || call.rawPath.includes('\0')) {
     return {
@@ -184,6 +281,18 @@ export function evaluateDirectorFileAccess(params: {
       decision: 'deny',
       reason: `无法解析目标路径：${call.rawPath}`,
     };
+  }
+
+  // Strictly scoped read-only system exceptions outside `data/`:
+  // 1) AgyTavern's own plugin `skills/**/*.md` (e.g. host auto-attached `/ooc` SKILL.md)
+  // 2) This conversation's OWN host-truncated tool output `.system_generated/steps/<N>/output.txt`
+  if (call.kind === 'read') {
+    if (
+      isAllowedPluginSkillRead(store, realTarget) ||
+      isAllowedOwnStepOutputRead(realTarget, conversationId || branch.conversationId, transcriptPath || branch.transcriptPath)
+    ) {
+      return { decision: 'allow', resolvedPath: realTarget };
+    }
   }
 
   const realDataDir = realPathOrResolved(store.dataDir);

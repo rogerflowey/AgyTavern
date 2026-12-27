@@ -21,7 +21,7 @@ export function createDefaultNarrativePreset(): PresetProfile {
     outputContractTheater: [
       '【正文模式输出契约】',
       '- 直接在主对话框逐字流式输出纯净自然排版的主剧情正文，不输出任何 `<game>` / `<options>` / `<comment>` 等旧 XML 外壳标签。',
-      '- 正文结束后调用 `rp_commit_turn` 提交元数据：若启用了行动选项模块则填 `options`（3 条具体、有张力的行动方向），按需填 `location` / `timeOfDay` / `mood` / `outfit` / `summary` 与 `tags` / `hud` / `panels` / `comment`；若对长线暗流、派系张力、未揭露伏笔或场外 NPC 进度有新打算，可随手更新分支 `state/director-notes.md`（对玩家隐藏，可与 `rp_commit_turn` 同轮并行写入，无变化不动）。',
+      '- 正文结束后（**正文末尾严禁写 `✦`**）直接调用 `rp_commit_turn` 提交元数据：若启用了行动选项模块则填 `options`（3 条具体、有张力的行动方向），按需填 `location` / `timeOfDay` / `mood` / `outfit` / `summary` 与 `tags` / `hud` / `panels` / `comment`；若对长线暗流、派系张力、未揭露伏笔或场外 NPC 进度有新打算，优先在动笔写正文前静默更新分支 `state/director-notes.md`（对玩家隐藏，无变化不动）。',
       '- 将场景推演、角色内心算计与一致性核对全部保留在原生内部思考块内，不要泄露到正文中。',
     ].join('\n'),
     outputContractChat: [
@@ -84,7 +84,7 @@ export function createDefaultNarrativePreset(): PresetProfile {
         content: [
           '落笔前请在原生内部思考块做轻量双镜头构思（严禁输出到正文）：',
           '1. **拉远看一眼脉络**：对照分支 `state/director-notes.md`（若有）与当下气氛，感受这一步适合慢下来细写日常肌理、埋个轻巧的引子，还是自然接住前文积攒的张力；若需要新纹理或转场支点，按需静默 `read_file` 翻阅世界书词条、参考书库或历史楼层（跨多条模糊检索可用 `rp_search_lore` / `rp_recall_floors`），避开太顺手的熟套桥段。',
-          '2. **推近回到现场**：核对上一轮的场景断点、人物站位衣着与各自的信息边界（谁知道什么、谁没察觉什么），顺着角色真实的呼吸与潜台词自然落笔，给 {{user}} 留出自然的介入空间；若对长线暗流、派系张力、未揭露伏笔或场外 NPC 进度有了新打算，在提交 `rp_commit_turn` 时并行更新 `state/director-notes.md`（无变化不动，勿仅抄写零碎战斗数值）。',
+          '2. **推近回到现场**：核对上一轮的场景断点、人物站位衣着与各自的信息边界（谁知道什么、谁没察觉什么）；若对长线暗流、派系张力、未揭露伏笔或场外 NPC 进度有了新打算，优先在落笔前顺手静默更新 `state/director-notes.md`（无变化不动，勿仅抄写零碎战斗数值），随后顺着角色真实的呼吸与潜台词自然落笔，给 {{user}} 留出自然的介入空间。',
         ].join('\n'),
       },
       {

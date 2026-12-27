@@ -845,4 +845,68 @@ describe('Agent-Native rp-director: dynamic sandbox, branch workspace, history p
     );
     expect(fs.readFileSync(notesFile, 'utf8').trim()).toBe('初版手记');
   });
+
+  it('allows read-only access to own plugin skills/*.md and own conversation step output.txt while denying writes, sibling conversations, and non-output logs', async () => {
+    const root = makeTmpDir();
+    const { store, campA } = seedFixture(root);
+
+    const convId = 'conv-own-step-123456';
+    const otherConvId = 'conv-other-step-999999';
+    const brainRoot = path.join(root, 'fake-brain');
+    const trPath = path.join(brainRoot, convId, '.system_generated', 'logs', 'transcript_full.jsonl');
+    writeTranscript(trPath, [{ step_index: 0, type: 'USER_INPUT', content: '/ooc test' }]);
+
+    const ownStepOutput = path.join(brainRoot, convId, '.system_generated', 'steps', '12', 'output.txt');
+    const ownStepOtherFile = path.join(brainRoot, convId, '.system_generated', 'steps', '12', 'secret.json');
+    const otherConvOutput = path.join(brainRoot, otherConvId, '.system_generated', 'steps', '12', 'output.txt');
+    fs.mkdirSync(path.dirname(ownStepOutput), { recursive: true });
+    fs.mkdirSync(path.dirname(otherConvOutput), { recursive: true });
+    fs.writeFileSync(ownStepOutput, 'full truncated tool output\n', 'utf8');
+    fs.writeFileSync(ownStepOtherFile, '{"secret":true}\n', 'utf8');
+    fs.writeFileSync(otherConvOutput, 'other conversation output\n', 'utf8');
+
+    const skillMd = path.join(root, '.plugin-dist', 'agy-tavern', 'skills', 'ooc', 'SKILL.md');
+    const pluginCode = path.join(root, '.plugin-dist', 'agy-tavern', 'dist', 'server', 'index.js');
+    fs.mkdirSync(path.dirname(skillMd), { recursive: true });
+    fs.mkdirSync(path.dirname(pluginCode), { recursive: true });
+    fs.writeFileSync(skillMd, '# OOC Skill\n', 'utf8');
+    fs.writeFileSync(pluginCode, 'console.log("server");\n', 'utf8');
+
+    const bound = await bindConversationAndBuildSessionStart({
+      store,
+      conversationId: convId,
+      transcriptPath: trPath,
+      campaignId: campA.id,
+    });
+    expect(bound).not.toBeNull();
+
+    // Allowed read-only system exceptions
+    const allowSkill = await runPreToolUse(
+      { conversationId: convId, transcriptPath: trPath, toolCall: { name: 'read_file', args: { Path: skillMd } } },
+      root,
+    );
+    expect(allowSkill.decision).toBe('allow');
+
+    const allowOwnStep = await runPreToolUse(
+      { conversationId: convId, transcriptPath: trPath, toolCall: { name: 'read_file', args: { Path: ownStepOutput } } },
+      root,
+    );
+    expect(allowOwnStep.decision).toBe('allow');
+
+    // Denied: writes, non-skill plugin files, sibling conversation step outputs, transcript logs, non-output.txt files
+    for (const badCall of [
+      { name: 'edit_file', args: { Path: skillMd } },
+      { name: 'write_file', args: { Path: ownStepOutput } },
+      { name: 'read_file', args: { Path: pluginCode } },
+      { name: 'read_file', args: { Path: otherConvOutput } },
+      { name: 'read_file', args: { Path: trPath } },
+      { name: 'read_file', args: { Path: ownStepOtherFile } },
+    ]) {
+      const denied = await runPreToolUse(
+        { conversationId: convId, transcriptPath: trPath, toolCall: badCall },
+        root,
+      );
+      expect(denied.decision, `Expected deny for ${badCall.name} ${badCall.args.Path}`).toBe('deny');
+    }
+  });
 });

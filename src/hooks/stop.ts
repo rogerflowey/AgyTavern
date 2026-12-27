@@ -34,7 +34,7 @@ function buildStopContinuationReason(params: {
   const route = `\`campaignId: "${campaignId}", branchId: "${branchId}"\``;
 
   if (hasActiveExtensions) {
-    return `[系统自动补录] 本轮正文尚未提交 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出已写过的前文或道歉文字**：① 若当前停在中途需调用扩展工具的节点且还需续写下一段，请立即调用 \`mcp_agy-tavern_agy-tavern_rp_ext_call\` 并顺着结果续写（之后若再遇中途停笔调用，在段末另起一行落 \`✦\` 并同轮调用）；② 若整楼正文已全部写完，请立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 ${route}）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`、\`hud\` 等，持久化面板与幕后手记如已在 \`state/\` 文件改过会自动同步，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`;
+    return `[系统自动补录] 本轮正文尚未提交 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出已写过的前文或道歉文字**：① 若当前停在中途需调用扩展工具的节点且还需续写下一段，请立即调用 \`mcp_agy-tavern_agy-tavern_rp_ext_call\` 并顺着结果续写（之后若再遇中途停笔调用，直接同轮附带调用，**段末严禁写 \`✦\`**）；② 若整楼正文已全部写完，请立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 ${route}）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`、\`hud\` 等，持久化面板与幕后手记如已在 \`state/\` 文件改过会自动同步，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`;
   }
 
   return `[系统自动补录] 你刚才已在主对话框输出完本轮剧情正文，但漏掉了最后一步调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出任何正文或道歉文字**，现在立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 ${route}）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`、\`hud\` 等，持久化面板与幕后手记如已在 \`state/\` 文件改过会自动同步，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`;

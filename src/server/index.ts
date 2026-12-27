@@ -524,7 +524,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           panels: {
             type: 'array',
             description:
-              'Optional one-off/ephemeral panels for this floor only. Long-lived persisted panels live as Markdown files under `<STATE_DIR>/panels/<key>.md` (edit directly with edit_file/write_file in parallel with rp_commit_turn; auto-synced and snapshotted on commit).',
+              'Optional one-off/ephemeral panels for this floor only. Long-lived persisted panels live as Markdown files under `<STATE_DIR>/panels/<key>.md` (prefer silent edit_file/write_file before streaming prose when structure changes; auto-synced and snapshotted on commit).',
             items: {
               type: 'object',
               required: ['title', 'content'],
