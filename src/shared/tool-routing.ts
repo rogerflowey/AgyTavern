@@ -10,8 +10,8 @@ export const AGY_TAVERN_ROUTED_TOOLS = new Set([
   'rp_ext_call',
   'rp_list_sessions',
   'rp_inspect_campaign_index',
-  'rp_read_reference',
   'rp_validate_data',
+  'rp_cg_studio',
 ]);
 
 export interface ToolRoutingTicket {

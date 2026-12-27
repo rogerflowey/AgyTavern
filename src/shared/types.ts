@@ -301,35 +301,8 @@ export interface StoryPanel {
   content: string;
   collapsible?: boolean;
   defaultCollapsed?: boolean;
-  /** When true (requires `key`), persist in branch state and auto-inherit across subsequent turns */
-  persist?: boolean;
   /** Rehydration truncation priority: 'core' ledgers are protected first during post-compact rehydration */
   priority?: PanelPriority;
-}
-
-export interface PanelPatch {
-  /** Stable panel key targeting an existing persisted/ancestor panel (or creating a new one with `title`) */
-  key: string;
-  /** Optional updated display title (or initial title when creating a new persisted panel via patch) */
-  title?: string;
-  collapsible?: boolean;
-  defaultCollapsed?: boolean;
-  /** Optional priority override ('core' | 'normal' | 'low') */
-  priority?: PanelPriority;
-  /** Set true to remove and stop persisting this panel from this turn onward */
-  remove?: boolean;
-  /** Full content replacement shorthand for an existing persisted panel */
-  content?: string;
-  /** Replace or append entire `### <Heading>` Markdown sections (null or empty deletes the section) */
-  upsertSections?: Record<string, string | null>;
-  /** Delete entire `### <Heading>` Markdown sections by heading name */
-  removeSections?: string[];
-  /** Upsert bullet items (`- **Label**：value`) inside specific `### <Heading>` sections (null deletes item) */
-  upsertItems?: Record<string, Record<string, string | null>>;
-  /** Upsert top-level bullet items inside the root/preamble block (for panels without `###` headings) */
-  upsertRootItems?: Record<string, string | null>;
-  /** Append lines to specific `### <Heading>` sections without replacing existing content */
-  appendToSections?: Record<string, string>;
 }
 
 export interface PersistedPanelRecord {
@@ -358,6 +331,7 @@ export interface StoryTurnRevision {
   options: string[];
   status?: TurnStatusSnapshot;
   tags?: Record<string, string>;
+  hud?: Record<string, string>;
   panels?: StoryPanel[];
   amendMode?: 'replace' | 'splice';
   amendAnchor?: string;
@@ -379,10 +353,10 @@ export interface StoryTurn {
   status?: TurnStatusSnapshot;
   /** Open key-value header badges (e.g. { "地点": "...", "好感": "72" }) */
   tags?: Record<string, string>;
+  /** Persistent incremental live HUD snapshot (volatile per-turn gauges/meters carried forward across turns) */
+  hud?: Record<string, string>;
   /** Open structured blocks rendered below prose (status cards, summaries, inner thoughts, etc.) */
   panels?: StoryPanel[];
-  /** Codex host identity is independent of story floors, including revisions. */
-  codex?: { threadId: string; turnId: string; callId: string };
   /** Originating conversation ID for branch/fork disambiguation */
   conversationId?: string;
   /** Branch ID within campaign branches.json */
@@ -427,13 +401,12 @@ export interface HandoffTailTurn {
   comment?: string;
   status?: TurnStatusSnapshot;
   tags?: Record<string, string>;
+  hud?: Record<string, string>;
 }
 
 export type BranchKind = 'root' | 'compaction' | 'fork';
 
 export interface CampaignBranch {
-  /** Ordered raw turn IDs retained by a native Codex fork or revert. */
-  codexTimeline?: string[];
   id: string;
   label: string;
   arcNumber: number;
@@ -641,7 +614,7 @@ export interface ConversationHookState {
   lastTurnTriggeredLoreKeys?: string[];
   /** Worldbook entries actively looked up by the Agent via rp_search_lore during this compaction cycle */
   queriedLoreLog?: QueriedLoreRecord[];
-  /** Reference docs actively looked up by the Agent via rp_read_reference during this compaction cycle */
+  /** Reference docs actively looked up by the Agent via read_file during this compaction cycle */
   queriedReferencesLog?: QueriedReferenceRecord[];
   turnCounter: number;
   lastInjectedAt: string;

@@ -178,7 +178,6 @@ export function createSidecarApiHandlers(
         styleNote: policy.styleNote || undefined,
         visualNotes: rt.store.getCampaignVisualNotes(camp.id) || undefined,
         referenceImages: refs,
-        hostKind: 'agy',
         isFirstMessage: !camp.artConversationId,
       });
       try {

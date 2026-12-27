@@ -10,7 +10,6 @@ import { buildCampaignRadarIndex, validateDataDirectory } from '../src/shared/da
 import { exportCampaignBundle, importCampaignBundle } from '../src/shared/export-import.js';
 import { createDefaultNarrativePreset } from '../src/shared/default-preset.js';
 import { runEditorPreInvocation } from '../src/hooks/editor-pre-invocation.js';
-import { runCodexDirector } from '../src/hooks/codex-director.js';
 import { bindConversationAndBuildSessionStart } from '../src/shared/session-binder.js';
 
 function createTempStore() {
@@ -144,7 +143,7 @@ describe('4-layer Taste Anchors (global -> card -> card×preset -> campaign)', (
     }
   });
 
-  it('injects all 4 layers in Agy SessionStart, Codex Director, Editor --campaign, Radar Index, and Bundle Export/Import', async () => {
+  it('injects all 4 layers in Agy SessionStart, Editor --campaign, Radar Index, and Bundle Export/Import', async () => {
     const { tmpRoot, store } = createTempStore();
     const importRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-taste-import-'));
     try {
@@ -189,42 +188,7 @@ describe('4-layer Taste Anchors (global -> card -> card×preset -> campaign)', (
       expect(agyText).toContain('CAMP_RULE_DELTA');
       expect(agyText).not.toContain('CP_RULE_GEMINI');
 
-      // 3. Codex Director on a separate campaign sharing the same card + Astra preset
-      const campCodex = store.createCampaign({
-        name: '星光局Codex',
-        cardId: card.id,
-        presetId: pAstra.id,
-        userName: '林晚',
-      });
-      store.saveCampaignTasteAnchors(campCodex.id, 'CAMP_CODEX_ONLY');
-      const transcript = path.join(tmpRoot, 'rollout-taste.jsonl');
-      fs.writeFileSync(
-        transcript,
-        JSON.stringify({ type: 'session_meta', payload: { id: 'codex-t1' } }) + '\n',
-      );
-      await runCodexDirector(store, {
-        hook_event_name: 'UserPromptSubmit',
-        session_id: 'codex-t1',
-        turn_id: 't0',
-        prompt: `/rp ${campCodex.id}`,
-        transcript_path: transcript,
-      });
-      const codexTurn = await runCodexDirector(store, {
-        hook_event_name: 'UserPromptSubmit',
-        session_id: 'codex-t1',
-        turn_id: 't1',
-        prompt: '开始',
-        transcript_path: transcript,
-      });
-      const codexCtx = JSON.stringify(codexTurn);
-      expect(codexCtx).toContain('G_RULE_ALPHA');
-      expect(codexCtx).toContain('C_RULE_BETA');
-      expect(codexCtx).toContain('CP_RULE_ASTRA');
-      expect(codexCtx).toContain('CAMP_CODEX_ONLY');
-      expect(codexCtx).not.toContain('CAMP_RULE_DELTA');
-      expect(codexCtx).not.toContain('CP_RULE_GEMINI');
-
-      // 4. Editor `/rp-preset preset_gemini --campaign <camp>` switches card×preset layer to Gemini!
+      // 3. Editor `/rp-preset preset_gemini --campaign <camp>` switches card×preset layer to Gemini!
       const editorRes = await runEditorPreInvocation(
         {
           conversationId: 'conv-ed-taste',

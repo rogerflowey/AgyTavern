@@ -37,7 +37,7 @@ import {
 } from '../src/shared/telemetry.js';
 import { runPreInvocation } from '../src/hooks/pre-invocation.js';
 import { createDefaultNarrativePreset } from '../src/shared/default-preset.js';
-import { listReferenceFiles, readReferenceFile } from '../src/shared/reference-reader.js';
+import { listReferenceFiles } from '../src/shared/reference-reader.js';
 
 function makeEntry(
   overrides: Partial<LorebookEntry> & { uid: string; comment: string; content: string },
@@ -293,13 +293,13 @@ describe('Thin-stack context, directorNotes, lore budgets, and stability fixes',
 
     const panelMd = formatPersistedPanelsForRehydration(
       [
-        { key: 'hud_fx', title: '装饰栏', content: 'x'.repeat(800), priority: 'low', updatedFloor: 1 },
-        { key: 'character_ledger', title: '人物档案', content: '核心角色状态', priority: 'core', updatedFloor: 1 },
+        { key: 'hud_fx', title: '装饰栏', content: 'x'.repeat(800), collapsible: true, defaultCollapsed: true, priority: 'low', updatedFloor: 1 },
+        { key: 'character_ledger', title: '人物档案', content: '核心角色状态', collapsible: true, defaultCollapsed: false, priority: 'core', updatedFloor: 1 },
       ],
       600,
     );
     expect(panelMd).toContain('核心角色状态');
-    expect(panelMd).toContain('rp_recall_floors({ includePanels: true })');
+    expect(panelMd).toContain('[已折叠，未展开] 装饰栏');
     expect(panelMd).not.toContain('rp_memory_ops');
   });
 
@@ -418,7 +418,7 @@ describe('Thin-stack context, directorNotes, lore budgets, and stability fixes',
     expect(rehyd.rehydratedTailCount).toBeGreaterThanOrEqual(1);
   });
 
-  it('filters tooling configs, dotfiles, and .catalog-ignore dirs from reference catalog while preserving blind-link reads', () => {
+  it('filters tooling configs, dotfiles, and locked .gate.json vaults from reference catalog while revealing unlocked files', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ref-filter-'));
     try {
       fs.mkdirSync(path.join(tmpDir, 'repo'), { recursive: true });
@@ -427,15 +427,17 @@ describe('Thin-stack context, directorNotes, lore budgets, and stability fixes',
       fs.writeFileSync(path.join(tmpDir, 'repo', 'package.json'), '{"name":"x"}', 'utf8');
       fs.writeFileSync(path.join(tmpDir, 'repo', 'tsconfig.json'), '{}', 'utf8');
       fs.writeFileSync(path.join(tmpDir, 'repo', 'guide.md'), '# 公开指南\n内容', 'utf8');
-      fs.writeFileSync(path.join(tmpDir, 'classified', '.catalog-ignore'), 'sealed\n', 'utf8');
+      fs.writeFileSync(
+        path.join(tmpDir, 'classified', '.gate.json'),
+        JSON.stringify({ mode: 'ask', defaultClearance: 4, hideFromCatalog: true, rules: [] }),
+        'utf8',
+      );
       fs.writeFileSync(path.join(tmpDir, 'classified', 'CL4.md'), '# 四级密卷\n机密档案内容', 'utf8');
 
-      const listed = listReferenceFiles(tmpDir).map((f) => f.relPath);
-      expect(listed).toEqual(['repo/guide.md']);
-
-      // Explicit blind-link path inside .catalog-ignore dir remains readable
-      const readRes = readReferenceFile(tmpDir, 'classified/CL4.md', { mode: 'search', query: '机密档案' });
-      expect(readRes.matches?.length).toBe(1);
+      expect(listReferenceFiles(tmpDir).map((f) => f.relPath)).toEqual(['repo/guide.md']);
+      expect(
+        listReferenceFiles(tmpDir, { clearance: { level: 4, unlocked: [] } }).map((f) => f.relPath),
+      ).toEqual(['classified/CL4.md', 'repo/guide.md']);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -445,10 +447,10 @@ describe('Thin-stack context, directorNotes, lore budgets, and stability fixes',
     const preset = createDefaultNarrativePreset();
     const ids = preset.modules.map((m) => m.id);
     expect(ids).toContain('mod_director_intuition');
-    expect(preset.outputContractTheater).toContain('directorNotes');
+    expect(preset.outputContractTheater).toContain('state/director-notes.md');
     const thinking = preset.modules.find((m) => m.id === 'mod_thinking_guide');
     expect(thinking?.content).toContain('拉远看一眼脉络');
-    expect(thinking?.content).toContain('directorNotes');
+    expect(thinking?.content).toContain('state/director-notes.md');
   });
 
   it('strips trailing leaked commit/tool meta-directives without touching genuine narrative prose', () => {

@@ -11,12 +11,7 @@ import {
   tokenizeForRecall,
 } from '../src/shared/recall.js';
 import { computeLineDiff } from '../src/shared/diff.js';
-import {
-  decodeTextBuffer,
-  listReferenceFiles,
-  parseChapterOutline,
-  readReferenceFile,
-} from '../src/shared/reference-reader.js';
+import { listReferenceFiles } from '../src/shared/reference-reader.js';
 import {
   buildCampaignRadarIndex,
   validateDataDirectory,
@@ -254,63 +249,8 @@ describe('Line Diff (LCS + Large-File Fallback)', () => {
   });
 });
 
-describe('Reference Reader (Encoding, Outline, Path Jail)', () => {
-  it('decodes UTF-8, UTF-8 BOM, UTF-16LE BOM, UTF-16BE BOM, and GBK/GB18030 buffers', () => {
-    const utf8 = decodeTextBuffer(Buffer.from('你好世界 Hello', 'utf8'));
-    expect(utf8).toEqual({ text: '你好世界 Hello', encoding: 'utf-8' });
-
-    const utf8Bom = decodeTextBuffer(
-      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('带BOM文本', 'utf8')]),
-    );
-    expect(utf8Bom).toEqual({ text: '带BOM文本', encoding: 'utf-8' });
-
-    const utf16leBom = decodeTextBuffer(
-      Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('你好', 'utf16le')]),
-    );
-    expect(utf16leBom).toEqual({ text: '你好', encoding: 'utf-16le' });
-
-    // UTF-16BE BOM + "你好" (U+4F60 U+597D)
-    const utf16beBom = decodeTextBuffer(Buffer.from([0xfe, 0xff, 0x4f, 0x60, 0x59, 0x7d]));
-    expect(utf16beBom).toEqual({ text: '你好', encoding: 'utf-16be' });
-
-    // GBK bytes for "你好"
-    const gbk = decodeTextBuffer(Buffer.from([0xc4, 0xe3, 0xba, 0xc3]));
-    expect(gbk.text).toBe('你好');
-    expect(gbk.encoding).toBe('gb18030');
-  });
-
-  it('parses Chinese, English, Markdown, and bracket chapter outlines with exact offsets', () => {
-    const sample = [
-      '前言内容',
-      '第一章 雾中钟楼',
-      '钟声在午夜敲响。',
-      'Chapter 2 The Clockmaker',
-      'Gears turned in the dark.',
-      '## 第三节 地下密室',
-      '石门缓缓开启。',
-      '【终章】',
-      '黎明降临。',
-    ].join('\n');
-
-    const outline = parseChapterOutline(sample);
-    expect(outline.length).toBe(4);
-    expect(outline.map((c) => c.title)).toEqual([
-      '第一章 雾中钟楼',
-      'Chapter 2 The Clockmaker',
-      '## 第三节 地下密室',
-      '【终章】',
-    ]);
-    expect(outline[0].startLine).toBe(2);
-    expect(outline[1].startLine).toBe(4);
-
-    // Slicing by startChar + lengthChars matches exact chapter text
-    const ch0 = sample.slice(outline[0].startChar, outline[0].startChar + outline[0].lengthChars);
-    expect(ch0).toContain('第一章 雾中钟楼');
-    expect(ch0).toContain('钟声在午夜敲响。');
-    expect(ch0).not.toContain('Chapter 2');
-  });
-
-  it('lists jailed reference files up to depth 2, supports read modes, and blocks path/symlink escapes', () => {
+describe('Reference Catalog Listing (Path Jail & Depth Limit)', () => {
+  it('lists jailed reference files up to depth 2 and skips dotfiles, tooling configs, and escaping symlinks', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-ref-'));
     try {
       const refsDir = path.join(tmpRoot, 'references');
@@ -318,14 +258,7 @@ describe('Reference Reader (Encoding, Outline, Path Jail)', () => {
       fs.mkdirSync(path.join(refsDir, 'lore', 'deep', 'too-deep'), { recursive: true });
       fs.writeFileSync(outsideFile, 'TOP SECRET OUTSIDE DATA', 'utf8');
 
-      const novelContent = [
-        '第一章 序幕',
-        '雾气笼罩着古老的石桥，守夜人提着铜灯巡逻。',
-        '第二章 密信',
-        '信封上盖着银色蜡印，字迹提到北塔星图。',
-      ].join('\n');
-
-      fs.writeFileSync(path.join(refsDir, 'novel.txt'), novelContent, 'utf8');
+      fs.writeFileSync(path.join(refsDir, 'novel.txt'), '第一章 序幕\n雾气笼罩着古老的石桥。', 'utf8');
       fs.writeFileSync(path.join(refsDir, 'lore', 'world.md'), '# 世界观\n魔法源自星辰。', 'utf8');
       fs.writeFileSync(
         path.join(refsDir, 'lore', 'deep', 'notes.json'),
@@ -348,35 +281,6 @@ describe('Reference Reader (Encoding, Outline, Path Jail)', () => {
       expect(relPaths).toContain('lore/deep/notes.json');
       expect(relPaths).not.toContain('lore/deep/too-deep/ignored.txt');
       expect(relPaths).not.toContain('escape-link.txt');
-
-      // Outline, chapter, excerpt, and search modes
-      const outlineRes = readReferenceFile(refsDir, 'novel.txt', { mode: 'outline' });
-      expect(outlineRes.chapters?.length).toBe(2);
-
-      const ch1Res = readReferenceFile(refsDir, 'novel.txt', { mode: 'chapter', chapterIndex: 1 });
-      expect(ch1Res.content).toContain('第二章 密信');
-      expect(ch1Res.content).toContain('北塔星图');
-
-      const excerptRes = readReferenceFile(refsDir, 'novel.txt', {
-        mode: 'excerpt',
-        startChar: 0,
-        maxChars: 12,
-      });
-      expect(excerptRes.content?.length).toBe(12);
-      expect(excerptRes.hasMore).toBe(true);
-
-      const searchRes = readReferenceFile(refsDir, 'novel.txt', {
-        mode: 'search',
-        query: '北塔星图',
-      });
-      expect(searchRes.matches?.length).toBe(1);
-      expect(searchRes.matches?.[0].chapterIndex).toBe(1);
-
-      // Path jail enforcement
-      expect(() => readReferenceFile(refsDir, '../outside-secret.txt')).toThrow(/escapes/i);
-      expect(() => readReferenceFile(refsDir, 'lore/../../outside-secret.txt')).toThrow(/escapes/i);
-      expect(() => readReferenceFile(refsDir, outsideFile)).toThrow(/relative/i);
-      expect(() => readReferenceFile(refsDir, 'escape-link.txt')).toThrow(/symlink escapes/i);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

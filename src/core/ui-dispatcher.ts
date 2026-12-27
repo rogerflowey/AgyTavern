@@ -2,12 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import {
-  acquireCodexLock,
-  deleteSession,
-  readSession,
-  saveSession,
-} from '../shared/codex-session.js';
 import { sanitizeId } from '../shared/storage.js';
 import {
   parseCharacterCardFile,
@@ -16,6 +10,11 @@ import {
   resolveSafeStFile,
 } from '../shared/st-importer.js';
 import { getBranchAncestryTurns } from '../shared/branch-engine.js';
+import {
+  syncBranchHistoryProjection,
+  writeBranchStateWorkspaceFromVars,
+} from '../shared/branch-workspace.js';
+import { extractOocExcerptsFromTranscript } from '../shared/telemetry.js';
 import { listAvailableExtensions } from '../shared/extensions.js';
 import { parseFloorCoordString, recallFloorsHybrid } from '../shared/recall.js';
 import {
@@ -80,7 +79,6 @@ import {
   buildStatePayload,
   bumpStateMutationNonce,
   computeQuickStateVersion,
-  ensureCodexForkSynced,
   getBindableForegroundConversation,
   getCachedCardAvatarDataUrl,
   invalidateDataWarningsCache,
@@ -174,20 +172,7 @@ export async function handleUiDispatch(
   const rawAction = String(params.action || '').trim();
   const action =
     rawAction === 'archive_ops' && args.action === 'save_taste' ? 'save_taste' : rawAction;
-  const isCodexUi = sessionCtx.host === 'codex';
   const isAgySidecar = sessionCtx.host === 'agy-sidecar';
-
-  if (isCodexUi) {
-    if (action === 'check_update' || action === 'apply_update') {
-      throw new Error('Codex 模式请在源码目录通过 Git 更新。');
-    }
-    if (action === 'update_campaign' && String(args.action || '') === 'sync_host_themes') {
-      throw new Error('Codex 不安装 AGY 主题。');
-    }
-    if (sessionCtx.threadId && (action === 'get_state' || action === 'update_campaign')) {
-      await ensureCodexForkSynced(rt, sessionCtx.threadId);
-    }
-  }
 
   const buildState = (
     opts: Omit<Parameters<typeof buildStatePayload>[1], 'sessionCtx'> = {},
@@ -202,7 +187,7 @@ export async function handleUiDispatch(
       const forceRefresh = Boolean(args.forceRefresh);
       const sinceVersion = typeof args.sinceVersion === 'string' ? args.sinceVersion.trim() : '';
 
-      if (!isCodexUi && !forceRefresh && sinceVersion) {
+      if (!forceRefresh && sinceVersion) {
         const curVer = computeQuickStateVersion(rt, {
           reqCampId: explicitNone ? '__none__' : reqCampId,
           reqBranchId: explicitNone ? undefined : reqBranchId,
@@ -335,7 +320,7 @@ export async function handleUiDispatch(
           args.initialMode === 'chat' || args.initialMode === 'theater'
             ? args.initialMode
             : undefined;
-        if (!isCodexUi && !isAgySidecar) {
+        if (!isAgySidecar) {
           store.saveConfig({ activeCampaignId: target.id });
         }
         const bindRes =
@@ -365,9 +350,7 @@ export async function handleUiDispatch(
           bindToast =
             bindRes.reason === 'campaign_already_bound'
               ? `⚠️「${target.name}」已绑定到原有对话，无法在此重新启动；已切换为只读浏览，请回到原对话继续。`
-              : isCodexUi
-                ? '⚠️ 当前 Codex 线程无法绑定（已有发言、正在生成或处于全局视图）；已切换为只读浏览，续接请新建空白线程并发送 /rp。'
-                : '⚠️ 当前对话无法绑定，请先在空白对话中发送 /rp；已切换为只读浏览。';
+              : '⚠️ 当前对话无法绑定，请先在空白对话中发送 /rp；已切换为只读浏览。';
         }
         return {
           content: [{ type: 'text', text: `switched:${target.id}` }],
@@ -382,9 +365,7 @@ export async function handleUiDispatch(
         const fg = getBindableForegroundConversation(rt, sessionCtx);
         if (!fg) {
           throw new Error(
-            isCodexUi
-              ? '当前 Codex 线程无法绑定（已有发言、正在生成或处于全局视图）：请在空白线程中发送 /rp 后再选卡开局。'
-              : '没有可绑定的空白对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp，再选卡开局。',
+            '没有可绑定的空白对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp，再选卡开局。',
           );
         }
         const cardId = String(args.cardId || '');
@@ -413,7 +394,6 @@ export async function handleUiDispatch(
           ...(Array.isArray(args.activeExtensionIds)
             ? { activeExtensionIds: args.activeExtensionIds.map(String) }
             : {}),
-          ...(isCodexUi ? { skipActivate: true } : {}),
         });
         if (prevCamp || initialMode === 'chat') {
           created = store.saveCampaign({
@@ -437,9 +417,7 @@ export async function handleUiDispatch(
         if (!bindRes.silentBound) {
           store.deleteCampaign(created.id);
           throw new Error(
-            isCodexUi
-              ? '当前 Codex 线程无法绑定（可能已有发言或正在生成）：请新建空白线程并发送 /rp 后再开新局。'
-              : '当前对话无法绑定（可能已有发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
+            '当前对话无法绑定（可能已有发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
           );
         }
         invalidateDataWarningsCache(rt);
@@ -463,9 +441,7 @@ export async function handleUiDispatch(
         const fg = getBindableForegroundConversation(rt, sessionCtx);
         if (!fg) {
           throw new Error(
-            isCodexUi
-              ? '当前 Codex 线程无法绑定（已有发言、正在生成或处于全局视图）：请新建空白线程并发送 /rp 后再开新局。'
-              : '没有可绑定的空白对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp，再开新局。',
+            '没有可绑定的空白对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp，再开新局。',
           );
         }
         const { campaign: prev } = resolveCampaignOrThrowForApp(store, args, sessionCtx);
@@ -481,7 +457,6 @@ export async function handleUiDispatch(
           userPersona: prev.userPersona,
           activeWorldbookIds: [...prev.activeWorldbookIds],
           activeExtensionIds: [...(prev.activeExtensionIds || [])],
-          ...(isCodexUi ? { skipActivate: true } : {}),
         });
         store.saveCampaign({
           ...created,
@@ -511,9 +486,7 @@ export async function handleUiDispatch(
         if (!bindRes.silentBound) {
           store.deleteCampaign(created.id);
           throw new Error(
-            isCodexUi
-              ? '当前 Codex 线程无法绑定（可能已有发言或正在生成）：请新建空白线程并发送 /rp 后再开新局。'
-              : '当前对话无法绑定（可能已有发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
+            '当前对话无法绑定（可能已有发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
           );
         }
         invalidateDataWarningsCache(rt);
@@ -533,22 +506,7 @@ export async function handleUiDispatch(
       } else if (subAction === 'delete_campaign') {
         const targetId = String(args.campaignId || '').trim();
         if (!targetId) throw new Error('campaignId 不能为空');
-        const codexOwners = store
-          .listBranches(targetId)
-          .map((b) => b.conversationId)
-          .filter((cid): cid is string => Boolean(cid?.startsWith('codex:')))
-          .map((cid) => cid.slice(6));
-        for (const tid of codexOwners) {
-          const ownerSession = readSession(store, tid);
-          if (ownerSession?.campaignId === targetId && ownerSession.active) {
-            throw new Error('该剧目关联的 Codex 线程正在生成，请稍后再删除。');
-          }
-        }
         store.deleteCampaign(targetId);
-        for (const tid of codexOwners) {
-          const ownerSession = readSession(store, tid);
-          if (ownerSession?.campaignId === targetId) deleteSession(store, tid);
-        }
       } else if (subAction === 'rename_campaign') {
         const targetId =
           (typeof args.campaignId === 'string' && args.campaignId.trim()) ||
@@ -572,13 +530,11 @@ export async function handleUiDispatch(
         const matchedBranch = timelineId
           ? store.findBranchByConversation(camp.id, timelineId)
           : null;
-        if (!isCodexUi) {
-          store.saveCampaign({
-            ...camp,
-            ...(matchedBranch ? { activeBranchId: matchedBranch.id } : {}),
-            pinnedTimelineId: timelineId || undefined,
-          });
-        }
+        store.saveCampaign({
+          ...camp,
+          ...(matchedBranch ? { activeBranchId: matchedBranch.id } : {}),
+          pinnedTimelineId: timelineId || undefined,
+        });
       } else if (subAction === 'switch_branch') {
         const { campaign: camp } = resolveCampaignOrThrowForApp(store, args, sessionCtx);
         const branchId = typeof args.branchId === 'string' ? args.branchId.trim() : '';
@@ -586,7 +542,7 @@ export async function handleUiDispatch(
         if (!target || target.id !== branchId) {
           throw new Error(`未找到分支：${branchId}`);
         }
-        if (!isCodexUi && !isAgySidecar) {
+        if (!isAgySidecar) {
           store.saveCampaign({
             ...camp,
             activeBranchId: target.id,
@@ -646,6 +602,11 @@ export async function handleUiDispatch(
             : {};
         store.saveCampaignVars(camp.id, nextVars, activeBranch?.id);
         if (activeBranch) {
+          try {
+            writeBranchStateWorkspaceFromVars(store, camp.id, activeBranch.id, nextVars);
+          } catch {
+            // non-fatal workspace sync
+          }
           const anc = getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch });
           const curHead = anc.currentArcTurns[anc.currentArcTurns.length - 1];
           if (curHead) {
@@ -800,37 +761,16 @@ export async function handleUiDispatch(
           },
         };
       } else {
-        const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(
+        const { campaign: camp } = resolveCampaignOrThrowForApp(
           store,
           args,
           sessionCtx,
         );
-        if (isCodexUi && (args.mode === 'chat' || args.mode === 'theater')) {
-          if (!sessionCtx.threadId) throw new Error('仅能在对话线程侧栏中切换模式。');
-          const unlock = acquireCodexLock(store, sessionCtx.threadId);
-          try {
-            const session = readSession(store, sessionCtx.threadId);
-            const targetBranchId =
-              (typeof args.branchId === 'string' && args.branchId.trim()) || activeBranch?.id;
-            if (!session || session.campaignId !== camp.id || session.branchId !== targetBranchId)
-              throw new Error('仅能在已绑定的当前线程切换模式。');
-            session.ooc = args.mode === 'chat';
-            saveSession(store, session);
-            if (session.active) {
-              modeSwitchToast = session.ooc
-                ? '已切至 OOC 模式，下一轮生效'
-                : '已切至剧场模式，下一轮生效';
-            }
-          } finally {
-            unlock();
-          }
-        }
         const scanDepth = toFiniteNumber(args.loreScanDepth);
         const maxRecursion = toFiniteNumber(args.loreMaxRecursion);
         store.saveCampaign({
           ...camp,
-          ...(!isCodexUi &&
-          typeof args.mode === 'string' &&
+          ...(typeof args.mode === 'string' &&
           (args.mode === 'theater' || args.mode === 'chat')
             ? { mode: args.mode }
             : {}),
@@ -994,6 +934,27 @@ export async function handleUiDispatch(
         },
         turnId,
       );
+      if (activeBranch) {
+        try {
+          const anc = getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch });
+          const oocExcerpts = activeBranch.conversationId
+            ? extractOocExcerptsFromTranscript(
+                activeBranch.transcriptPath,
+                activeBranch.conversationId,
+                40,
+              )
+            : [];
+          syncBranchHistoryProjection({
+            store,
+            campaign: camp,
+            branch: activeBranch,
+            allAncestryTurns: anc.allAncestryTurns,
+            oocExcerpts,
+          });
+        } catch {
+          // non-fatal history sync
+        }
+      }
       invalidateDataWarningsCache(rt);
       const state = buildState({ campaignId: camp.id, branchId: activeBranch?.id });
       return { content: [{ type: 'text', text: 'ok' }], structuredContent: state };
@@ -2242,7 +2203,6 @@ export async function handleUiDispatch(
             styleNote: policy.styleNote || undefined,
             visualNotes: visualNotes || undefined,
             referenceImages: refs,
-            hostKind: isCodexUi ? 'codex' : 'agy',
             isFirstMessage: !camp.artConversationId,
           });
 
@@ -2310,7 +2270,7 @@ export async function handleUiDispatch(
             }
           }
 
-          // Codex or Global view: return a crisp self-contained task prompt to paste into the parallel Art Studio thread
+          // Global view fallback: return a crisp self-contained task prompt to paste into the parallel Art Studio conversation
           const state = buildState({ campaignId: camp.id, branchId: effBranchId });
           return {
             content: [{ type: 'text', text: 'cg_copy_prompt' }],

@@ -21,7 +21,6 @@ export function resolveStudioCliPath(store: TavernStore): string {
 }
 
 export interface EditorSessionStartPayload {
-  host?: 'agy' | 'codex';
   conversationId?: string;
   workspacePaths?: string[];
   transcriptPath?: string;
@@ -68,7 +67,6 @@ export async function runEditorSessionStart(
   const tasteAnchors = store.getGlobalTasteAnchors().trim();
 
   const bundle = buildEditorPresetBundle({
-    host: payload.host,
     preset,
     tasteAnchors,
   });

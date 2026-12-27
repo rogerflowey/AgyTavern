@@ -10,16 +10,6 @@ import {
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import {
-  acquireCodexLock,
-  captureCodexProse,
-  codexDiscussions,
-  codexStore,
-  parseCodexSource,
-  parseCodexThreadId,
-  readSession,
-  resolveCodexCall,
-} from '../shared/codex-session.js';
 import { TavernStore } from '../shared/storage.js';
 import {
   estimateArcContextTokens,
@@ -67,23 +57,28 @@ import {
   type RecallOptions,
 } from '../shared/recall.js';
 import {
-  listReferenceFiles,
-  readReferenceFile,
-  type ReferenceReadMode,
-} from '../shared/reference-reader.js';
-import {
   buildCampaignRadarIndex,
   validateDataDirectory,
 } from '../shared/data-guard.js';
 import {
-  DIRECTOR_NOTES_VAR_KEY,
-  MAX_DIRECTOR_NOTES_CHARS,
-  normalizePanelPatchesInput,
-  PERSISTED_PANELS_VAR_KEY,
-  readDirectorNotesFromVars,
-  readPersistedPanelsFromVars,
-  resolveCommitPanelsAndPersistedState,
-} from '../shared/panel-ledger.js';
+  applyHudPatch,
+  hudRecordsEqual,
+  interpolatePanelsWithHud,
+  LIVE_HUD_VAR_KEY,
+  normalizeHudPatchInput,
+  readLiveHudFromVars,
+} from '../shared/hud-state.js';
+import {
+  recordRecentTurnCommit,
+  waitForInflightStateWrites,
+} from '../shared/state-sync-barrier.js';
+import {
+  branchHistoryFloorFile,
+  collectLoreEntryFilePaths,
+  resolveWorkspaceStateForCommit,
+  syncBranchHistoryProjection,
+  writeBranchStateWorkspaceFromVars,
+} from '../shared/branch-workspace.js';
 import {
   resolveAllowedImageDomains,
   resolveEffectiveCustomCss,
@@ -101,7 +96,6 @@ import {
   buildStatePayload,
   bumpStateMutationNonce as bumpRuntimeNonce,
   createAppEngineRuntime,
-  ensureCodexForkSynced,
   getPendingCommitIds as getRuntimePendingCommitIds,
   invalidateDataWarningsCache as invalidateRuntimeWarnings,
   parseFloorsArg,
@@ -115,31 +109,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://agy-tavern/reader.html';
 const TURN_BAR_URI = 'ui://agy-tavern/turn-bar.html';
 
-const readerThread = process.argv[2] === '--codex-reader' ? process.argv[3] : undefined;
-const codexHost = !readerThread && process.env.AGY_TAVERN_HOST === 'codex';
-const editorHost = !readerThread && process.env.AGY_TAVERN_HOST === 'codex-editor';
-const editorTools = new Set([
-  'rp_recall_floors',
-  'rp_search_lore',
-  'rp_read_reference',
-  'rp_list_sessions',
-  'rp_inspect_campaign_index',
-  'rp_validate_data',
-  'rp_cg_studio',
-]);
-const codexTools = new Set([
-  'rp_open_reader',
-  'rp_commit_turn',
-  'rp_recall_floors',
-  'rp_search_lore',
-  'rp_ext_call',
-  'rp_list_sessions',
-  'rp_read_reference',
-  'rp_cg_studio',
-  'rp_app_dispatch',
-]);
-
-const store = codexHost || editorHost || readerThread ? codexStore() : new TavernStore();
+const store = new TavernStore();
 const rt = createAppEngineRuntime(store);
 
 let cachedHtml: { fp: string; mtimeMs: number; html: string } | null = null;
@@ -483,9 +453,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
     {
       name: 'rp_open_reader',
-      description: codexHost
-        ? 'Open or refresh the AgyTavern side panel reader & RP studio.'
-        : 'Open the AgyTavern full-page global asset manager (the live conversation side panel runs as a UI Sidecar).',
+      description:
+        'Open the AgyTavern full-page global asset manager (the live conversation side panel runs as a UI Sidecar).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -522,9 +491,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'rp_commit_turn',
-      description: codexHost
-        ? 'Archive the story just streamed in this turn. Send metadata only, omit game and userMessage. Never call for OOC.'
-        : 'Commit a completed RP story turn and render inline floor controls (action options, status tags, comment, star bookmark, context meter). In chat-first streaming mode (default), omit `game` (prose is streamed directly in chat and auto-archived from transcript); in side-panel mode, pass full prose in `game`.',
+      description:
+        'Commit a completed RP story turn and render inline floor controls (action options, status tags, panels, comment, star bookmark, context meter). In chat-first streaming mode (default), omit `game` (prose is streamed directly in chat and auto-archived from transcript); in side-panel mode, pass full prose in `game`.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -547,10 +515,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             additionalProperties: { type: 'string' },
             description: 'Optional open key-value header badges (e.g. location, mood, affection, time).',
           },
+          hud: {
+            type: 'object',
+            additionalProperties: { type: ['string', 'number', 'boolean', 'null'] },
+            description:
+              'Persistent incremental live state values referenced by persisted panels via `{{hud.<key>}}` (or `{{hud.<key>|fallback}}`), e.g. { "HP": "22/34", "AC": "16", "浊度": "41%", "战场态势": null }. Omitted keys carry forward automatically; pass null or "" to delete. Not rendered as a separate UI bar — panels referencing `{{hud.*}}` update automatically with 0 extra edit_file calls.',
+          },
           panels: {
             type: 'array',
             description:
-              'Optional structured/collapsible blocks rendered below prose (status panel, summary card, inner thoughts, etc.). For long-lived character/relationship ledgers, submit the full panel ONCE with a stable `key` and `persist: true`; on subsequent turns omit unchanged persisted panels (auto-carried forward) or update only changed entries via `panelPatches`.',
+              'Optional one-off/ephemeral panels for this floor only. Long-lived persisted panels live as Markdown files under `<STATE_DIR>/panels/<key>.md` (edit directly with edit_file/write_file in parallel with rp_commit_turn; auto-synced and snapshotted on commit).',
             items: {
               type: 'object',
               required: ['title', 'content'],
@@ -560,63 +534,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
                 content: { type: 'string' },
                 collapsible: { type: 'boolean' },
                 defaultCollapsed: { type: 'boolean' },
-                persist: {
-                  type: 'boolean',
-                  description:
-                    'Set true (with a stable `key`) to persist this panel across subsequent turns on this branch and enable incremental `panelPatches`.',
-                },
                 priority: {
                   type: 'string',
                   enum: ['core', 'normal', 'low'],
-                  description:
-                    'Optional rehydration priority ("core" ledgers like canon/character/inventory/threads are protected first after /compact).',
-                },
-              },
-            },
-          },
-          panelPatches: {
-            type: 'array',
-            description:
-              'Incremental delta updates for persisted panels (avoids rewriting unchanged character stats / NPCs every turn). Unmentioned sections and items stay intact and auto-carry forward.',
-            items: {
-              type: 'object',
-              required: ['key'],
-              properties: {
-                key: { type: 'string', description: 'Target persisted panel key (e.g. "character_ledger").' },
-                title: { type: 'string', description: 'Optional updated panel title (or initial title if creating new).' },
-                collapsible: { type: 'boolean' },
-                defaultCollapsed: { type: 'boolean' },
-                priority: { type: 'string', enum: ['core', 'normal', 'low'] },
-                remove: { type: 'boolean', description: 'Set true to remove and stop persisting this panel.' },
-                content: { type: 'string', description: 'Optional full-content replacement shorthand.' },
-                upsertSections: {
-                  type: 'object',
-                  additionalProperties: { type: ['string', 'null'] },
-                  description: 'Replace or add entire `### <Heading>` sections (null deletes the section).',
-                },
-                removeSections: {
-                  type: 'array',
-                  items: { type: 'string' },
-                  description: 'Delete entire `### <Heading>` sections by heading name.',
-                },
-                upsertItems: {
-                  type: 'object',
-                  additionalProperties: {
-                    type: 'object',
-                    additionalProperties: { type: ['string', 'null'] },
-                  },
-                  description:
-                    'Update or append `- **Label**：value` items inside named `### <Heading>` sections: { "人物关系网": { "角色名": "新数值与近况" } } (null deletes the item).',
-                },
-                upsertRootItems: {
-                  type: 'object',
-                  additionalProperties: { type: ['string', 'null'] },
-                  description: 'Update or append top-level `- **Label**：value` items for flat panels without `###` headings.',
-                },
-                appendToSections: {
-                  type: 'object',
-                  additionalProperties: { type: 'string' },
-                  description: 'Append extra lines to named `### <Heading>` sections without overwriting existing lines.',
                 },
               },
             },
@@ -626,11 +546,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           mood: { type: 'string' },
           outfit: { type: 'string' },
           summary: { type: 'string', description: 'Optional 1-line summary of what happened this floor.' },
-          directorNotes: {
-            type: 'string',
-            description:
-              'Optional private backstage scratchpad for your own future pacing/direction notes, unrevealed hooks, or off-screen dynamics (never rendered to the player; omit when unchanged to carry forward automatically, pass "" to clear).',
-          },
           cgCue: {
             type: 'object',
             description:
@@ -675,16 +590,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
         },
       },
-      ...(!codexHost
-        ? {
-            _meta: {
-              'antigravity/alwaysLoad': true,
-              ui: {
-                resourceUri: TURN_BAR_URI,
-              },
-            },
-          }
-        : {}),
+      _meta: {
+        'antigravity/alwaysLoad': true,
+        ui: {
+          resourceUri: TURN_BAR_URI,
+        },
+      },
     },
     {
       name: 'rp_recall_floors',
@@ -850,7 +761,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           allCampaigns: { type: 'boolean', description: 'If true, list sessions across every saved campaign.' },
         },
       },
-      _meta: { 'antigravity/alwaysLoad': true },
     },
     {
       name: 'rp_inspect_campaign_index',
@@ -863,34 +773,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: 'string',
             description: 'Optional target campaign ID (defaults to active campaign).',
           },
-        },
-      },
-    },
-    {
-      name: 'rp_read_reference',
-      description:
-        'Browse or read reference books/novels/lore docs inside data/references/ (supports list, outline, chapter, excerpt, and search modes).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          action: {
-            type: 'string',
-            enum: ['list', 'read'],
-            description: 'List readable files in data/references/ or read a specific file.',
-          },
-          relPath: {
-            type: 'string',
-            description: 'Relative path inside data/references/ when action is "read".',
-          },
-          mode: {
-            type: 'string',
-            enum: ['outline', 'chapter', 'excerpt', 'search'],
-            description: 'Reading mode: chapter outline, specific chapter, char excerpt, or substring search.',
-          },
-          chapterIndex: { type: 'number', description: '0-based chapter index when mode is "chapter".' },
-          startChar: { type: 'number', description: '0-based starting character offset when mode is "excerpt".' },
-          maxChars: { type: 'number', description: 'Maximum characters to return (default 3400).' },
-          query: { type: 'string', description: 'Substring query when mode is "search".' },
         },
       },
     },
@@ -910,7 +792,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'rp_cg_studio',
       description:
-        'AgyTavern Art Studio tool (for dedicated Art Studio conversations, Codex artist threads, or rp-studio-editor): attach a locally generated CG image (from Antigravity Nano Banana or Codex GPT Image 2) to a story floor, generate via configured external image API (openai-compat / gemini-api), or read/save campaign visual-notes.md.',
+        'AgyTavern Art Studio tool (for dedicated Art Studio conversations or rp-studio-editor): attach a locally generated CG image (from Antigravity Nano Banana) to a story floor, generate via configured external image API (openai-compat / gemini-api), or read/save campaign visual-notes.md.',
       inputSchema: {
         type: 'object',
         required: ['action', 'campaignId'],
@@ -999,7 +881,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         'openai/widgetAccessible': true,
       },
     },
-  ].filter(tool => editorHost ? editorTools.has(tool.name) : !codexHost || codexTools.has(tool.name)),
+  ],
 }));
 
 
@@ -1014,57 +896,9 @@ async function handleTool(req: CallToolRequest) {
       : topArgs
   ) as Record<string, unknown>;
 
-  let release: (() => void) | undefined;
-  const routingTicket =
-    !isDispatch && !codexHost && !editorHost
-      ? claimToolRoutingTicket(store.dataDir, name, args)
-      : null;
+  const routingTicket = !isDispatch ? claimToolRoutingTicket(store.dataDir, name, args) : null;
   try {
-    const meta = req.params._meta;
-    if (!codexHost && !editorHost && meta?.['x-codex-turn-metadata'] !== undefined) {
-      throw new Error('请为 Codex 单独配置 AGY_TAVERN_HOST=codex。');
-    }
-    if (editorHost && !editorTools.has(name)) throw new Error('工坊仅开放只读酒馆工具。');
-    if (
-      editorHost &&
-      ['rp_recall_floors', 'rp_search_lore', 'rp_inspect_campaign_index'].includes(name) &&
-      (typeof args.campaignId !== 'string' ||
-        !args.campaignId.trim() ||
-        store.getCampaign(args.campaignId)?.id !== args.campaignId)
-    ) {
-      throw new Error('请明确指定有效的目标剧目 ID。');
-    }
-    if (codexHost && !codexTools.has(name)) throw new Error('Codex 导演无权执行该操作。');
-
-    let sessionCtx: UiSessionContext = readerThread
-      ? { host: 'codex', threadId: readerThread }
-      : codexHost
-        ? { host: 'codex' }
-        : { host: 'global' };
-    let source: ReturnType<typeof parseCodexSource> | null = null;
-
-    if (codexHost) {
-      if (isDispatch) {
-        if (meta?.['x-codex-turn-metadata'] !== undefined) {
-          throw new Error('Codex 导演无权直接调用界面调度器。');
-        }
-        const uiThreadId =
-          meta?.threadId !== undefined && meta?.threadId !== null
-            ? parseCodexThreadId(meta.threadId)
-            : undefined;
-        sessionCtx = { host: 'codex', threadId: uiThreadId };
-      } else if (name === 'rp_open_reader') {
-        if (meta?.['x-codex-turn-metadata'] !== undefined) {
-          const parsed = parseCodexSource(meta);
-          await ensureCodexForkSynced(rt, parsed.threadId);
-        } else if (meta?.threadId !== undefined && meta?.threadId !== null) {
-          const parsedThreadId = parseCodexThreadId(meta.threadId);
-          await ensureCodexForkSynced(rt, parsedThreadId);
-        }
-      } else {
-        source = parseCodexSource(meta);
-      }
-    }
+    const sessionCtx: UiSessionContext = { host: 'global' };
 
     if (isDispatch) {
       return await handleUiDispatch(rt, {
@@ -1074,26 +908,9 @@ async function handleTool(req: CallToolRequest) {
       });
     }
 
-    if (source) release = acquireCodexLock(store, source.threadId);
-    const codex = source ? resolveCodexCall(store, source) : null;
-    if (codex) {
-      if (
-        (args.campaignId !== undefined && args.campaignId !== codex.campaign.id) ||
-        (args.branchId !== undefined && args.branchId !== codex.branch.id)
-      ) {
-        throw new Error('请求的剧目或分支与当前线程不一致。');
-      }
-    }
-
     switch (name) {
       case 'rp_open_reader': {
         const tab = args.tab === 'setup' ? 'setup' : 'reader';
-        if (codexHost) {
-          return {
-            content: [{ type: 'text', text: 'AgyTavern 阅读器已打开。' }],
-            structuredContent: { opened: true, tab },
-          };
-        }
         const targetCampId =
           routingTicket?.campaignId ||
           (typeof args.campaignId === 'string' ? args.campaignId.trim() : '');
@@ -1131,41 +948,11 @@ async function handleTool(req: CallToolRequest) {
       }
 
       case 'rp_commit_turn': {
-        const resolvedTool: {
-          campaign: CampaignMeta;
-          branch: CampaignBranch;
-          conversationId?: string;
-          transcriptPath?: string;
-          captureFromStepIndex?: number;
-        } = codex
-          ? {
-              campaign: codex.campaign,
-              branch: codex.branch,
-              conversationId: codex.branch.conversationId,
-            }
-          : resolveBranchForModelTool(args, routingTicket, {
-              forbidUnboundTicketOverride: true,
-            });
+        const resolvedTool = resolveBranchForModelTool(args, routingTicket, {
+          forbidUnboundTicketOverride: true,
+        });
         const { campaign: camp, branch } = resolvedTool;
         const effConvId = resolvedTool.conversationId || branch.conversationId;
-        if (codex) {
-          if (!codex.active.canCommit || args.mode === 'chat') {
-            throw new Error('OOC 讨论不写入剧情楼。');
-          }
-          const existing = store.readArcTurns(camp.id, branch.arcNumber).find(t =>
-            t.codex?.threadId === codex.source.threadId && t.codex.turnId === codex.source.turnId);
-          if (existing) {
-            return {
-              content: [{ type: 'text', text: `第 #${existing.floor} 楼已归档 [id:${existing.id}]` }],
-            };
-          }
-          // Reject incomplete rollouts before any panel or variable mutation.
-          const game = stripLegacyStoryWrappers(await captureCodexProse(codex));
-          if (!game) throw new Error('Codex 正文为空，未归档。');
-          args.game = game;
-          args.userMessage = codex.active.prompt;
-          args.mode = 'theater';
-        }
         const cfg = store.getConfig();
         const outputMode = cfg.outputMode || 'chat_inline';
         const rawGameArg = String(args.game || '').trim();
@@ -1207,14 +994,12 @@ async function handleTool(req: CallToolRequest) {
                 content: String(p.content || '').trim(),
                 collapsible: p.collapsible !== false,
                 defaultCollapsed: Boolean(p.defaultCollapsed),
-                ...(typeof p.persist === 'boolean' ? { persist: p.persist } : {}),
                 ...(p.priority === 'core' || p.priority === 'normal' || p.priority === 'low'
                   ? { priority: p.priority as 'core' | 'normal' | 'low' }
                   : {}),
               }))
               .filter((p) => p.title && p.content)
           : [];
-        const panelPatches = normalizePanelPatchesInput(args.panelPatches);
 
         const card = camp.cardId ? store.getCard(camp.cardId) : null;
         const preset =
@@ -1240,8 +1025,8 @@ async function handleTool(req: CallToolRequest) {
 
         // In chat_inline mode, if `game` was omitted, try immediate capture from THIS conversation's transcript_full.jsonl;
         // if `/continue` set `captureFromStepIndex`, stitch from the interrupted turn's anchor step_index!
-        const convTurnCtx = !codex && effConvId ? store.getConversationTurnContext(effConvId) : null;
-        const convHookMeta = !codex && effConvId ? store.getConversationHookState(effConvId) : undefined;
+        const convTurnCtx = effConvId ? store.getConversationTurnContext(effConvId) : null;
+        const convHookMeta = effConvId ? store.getConversationHookState(effConvId) : undefined;
         const captureFromStepIndex =
           resolvedTool.captureFromStepIndex !== undefined
             ? resolvedTool.captureFromStepIndex
@@ -1349,79 +1134,66 @@ async function handleTool(req: CallToolRequest) {
           }
         }
 
-        // Resolve persisted panels + incremental `panelPatches` BEFORE post-commit processor
-        // so inline turn-bar UI, Reader, branch vars.json, Revert rollback, and `/compact` rehydration
-        // all share the exact merged snapshot (and deferred Stop backfill never double-applies patches).
-        const hasExplicitPanelOps = panels.length > 0 || panelPatches.length > 0;
-        let basePersistedVars = reconciledCommit.vars;
-        let patchAncestryTurns = allAncestry;
+        // If a parallel `edit_file`/`write_file` into `state/` is currently in flight in the
+        // same assistant turn, wait briefly (~25ms ticks) for it to finish so TurnBar UI,
+        // StoryTurn, and varsSnapshot all capture the freshly written state on the first shot.
+        await waitForInflightStateWrites(store.dataDir, camp.id, branch.id);
+
+        const workspaceResolved = resolveWorkspaceStateForCommit({
+          store,
+          campaignId: camp.id,
+          branchId: branch.id,
+          baseVars: reconciledCommit.vars,
+          amendTargetVars: amendTarget?.varsSnapshot,
+          isAmend: Boolean(amendTarget),
+          submittedPanels: panels,
+          commitFloor,
+        });
+        if (Object.keys(workspaceResolved.varsPatch).length > 0) {
+          store.mergeCampaignVars(camp.id, workspaceResolved.varsPatch, branch.id);
+        }
+
+        // Persistent incremental live HUD (`vars._liveHud`):
+        // - Normal turns merge delta onto branch's current `_liveHud`.
+        // - Amends with explicit `hud` merge cleanly against pre-amend baseline (preventing ghost state leakage from superseded turns).
+        // - Amends omitting `hud` preserve the amendTarget's existing HUD verbatim.
+        const parsedHud = normalizeHudPatchInput(args.hud);
+        let preAmendHudVars: Record<string, unknown> = reconciledCommit.vars;
         if (amendTarget) {
           const targetIdx = allAncestry.findIndex((t) => t.id === amendTarget.id);
           const preAmendTurn = targetIdx > 0 ? allAncestry[targetIdx - 1] : undefined;
-          if (hasExplicitPanelOps) {
-            // Re-apply new panels/patches cleanly against pre-amend baseline so appendToSections never duplicates
-            const preBase = readPersistedPanelsFromVars(
-              preAmendTurn?.varsSnapshot ?? branch.initialVars ?? {},
-            );
-            const targetBase = readPersistedPanelsFromVars(amendTarget.varsSnapshot);
-            // If a patch updates a panel that was first created on amendTarget itself, keep that key reachable
-            const mergedBaseMap = new Map(preBase.map((r) => [r.key, r]));
-            for (const p of panelPatches) {
-              if (!mergedBaseMap.has(p.key)) {
-                const fromTarget = targetBase.find((r) => r.key === p.key);
-                if (fromTarget) mergedBaseMap.set(p.key, fromTarget);
-              }
-            }
-            basePersistedVars = {
-              ...reconciledCommit.vars,
-              [PERSISTED_PANELS_VAR_KEY]: [...mergedBaseMap.values()],
-            };
-            patchAncestryTurns = targetIdx >= 0 ? allAncestry.slice(0, targetIdx) : allAncestry;
-          } else if (amendTarget.varsSnapshot) {
-            basePersistedVars = amendTarget.varsSnapshot;
-          }
+          preAmendHudVars = preAmendTurn?.varsSnapshot ?? branch.initialVars ?? {};
         }
-
-        const basePersisted = readPersistedPanelsFromVars(basePersistedVars);
-        const resolvedPanels = resolveCommitPanelsAndPersistedState({
-          basePersisted,
-          ancestryTurns: patchAncestryTurns,
-          submittedPanels: panels,
-          panelPatches,
-          commitFloor,
-        });
-        if (resolvedPanels.persistedChanged || (amendTarget && hasExplicitPanelOps)) {
+        const baseHud = amendTarget
+          ? parsedHud.hasInput
+            ? readLiveHudFromVars(preAmendHudVars)
+            : amendTarget.varsSnapshot
+              ? readLiveHudFromVars(amendTarget.varsSnapshot)
+              : { ...(amendTarget.hud || {}) }
+          : readLiveHudFromVars(reconciledCommit.vars);
+        const hudResolved = parsedHud.hasInput
+          ? applyHudPatch(baseHud, parsedHud.patch)
+          : { nextHud: baseHud, changed: false, updatedKeys: [], deletedKeys: [] };
+        const shouldPersistHudVar =
+          hudResolved.changed ||
+          (Boolean(amendTarget) &&
+            parsedHud.hasInput &&
+            !hudRecordsEqual(readLiveHudFromVars(reconciledCommit.vars), hudResolved.nextHud));
+        if (shouldPersistHudVar) {
           store.mergeCampaignVars(
             camp.id,
-            { [PERSISTED_PANELS_VAR_KEY]: resolvedPanels.nextPersisted },
+            {
+              [LIVE_HUD_VAR_KEY]:
+                Object.keys(hudResolved.nextHud).length > 0 ? hudResolved.nextHud : null,
+            },
             branch.id,
           );
         }
 
-        // Persist private backstage `directorNotes` in `_directorNotes` (omitted = inherit, "" or null = clear)
-        const hasExplicitDirectorNotes =
-          typeof args.directorNotes === 'string' || args.directorNotes === null;
-        if (hasExplicitDirectorNotes) {
-          const cleanedDirectorNotes =
-            typeof args.directorNotes === 'string'
-              ? args.directorNotes.trim().slice(0, MAX_DIRECTOR_NOTES_CHARS)
-              : '';
-          store.mergeCampaignVars(
-            camp.id,
-            { [DIRECTOR_NOTES_VAR_KEY]: cleanedDirectorNotes },
-            branch.id,
-          );
-        } else if (amendTarget?.varsSnapshot && DIRECTOR_NOTES_VAR_KEY in amendTarget.varsSnapshot) {
-          const snapshotNotes = readDirectorNotesFromVars(amendTarget.varsSnapshot);
-          const currentNotes = readDirectorNotesFromVars(reconciledCommit.vars);
-          if (snapshotNotes !== currentNotes) {
-            store.mergeCampaignVars(
-              camp.id,
-              { [DIRECTOR_NOTES_VAR_KEY]: snapshotNotes },
-              branch.id,
-            );
-          }
-        }
+        const renderedPanels = interpolatePanelsWithHud(
+          workspaceResolved.mergedPanels,
+          hudResolved.nextHud,
+        );
 
         const baseDraft = {
           mode,
@@ -1434,7 +1206,8 @@ async function handleTool(req: CallToolRequest) {
             preset?.commentLabel ||
             undefined,
           tags,
-          panels: resolvedPanels.mergedPanels,
+          ...(Object.keys(hudResolved.nextHud).length > 0 ? { hud: hudResolved.nextHud } : {}),
+          panels: renderedPanels,
           status,
         };
 
@@ -1467,10 +1240,9 @@ async function handleTool(req: CallToolRequest) {
                   : {}),
               }
             : undefined;
-        const lastTurnLoreKeys =
-          !codex && Array.isArray(convHookMeta?.lastTurnTriggeredLoreKeys)
-            ? convHookMeta.lastTurnTriggeredLoreKeys.filter((k) => typeof k === 'string' && k.trim())
-            : [];
+        const lastTurnLoreKeys = Array.isArray(convHookMeta?.lastTurnTriggeredLoreKeys)
+          ? convHookMeta.lastTurnTriggeredLoreKeys.filter((k) => typeof k === 'string' && k.trim())
+          : [];
 
         const turn = store.appendTurn(
           camp.id,
@@ -1483,13 +1255,15 @@ async function handleTool(req: CallToolRequest) {
             ...(processed.draft.commentLabel ? { commentLabel: processed.draft.commentLabel } : {}),
             ...(processed.draft.status ? { status: processed.draft.status } : {}),
             ...(Object.keys(processed.draft.tags).length > 0 ? { tags: processed.draft.tags } : {}),
+            ...(processed.draft.hud && Object.keys(processed.draft.hud).length > 0
+              ? { hud: processed.draft.hud }
+              : {}),
             ...(processed.draft.panels.length > 0 ? { panels: processed.draft.panels } : {}),
             ...(parsedCgCue ? { cgCue: parsedCgCue } : {}),
             ...(lastTurnLoreKeys.length > 0 ? { triggeredLoreKeys: lastTurnLoreKeys } : {}),
             branchId: branch.id,
             ...(parentTurnId ? { parentTurnId } : {}),
             ...(branch.conversationId ? { conversationId: branch.conversationId } : {}),
-            ...(codex ? { codex: codex.source } : {}),
             varsSnapshot: { ...processed.vars },
             ...(amendTarget
               ? {
@@ -1516,20 +1290,18 @@ async function handleTool(req: CallToolRequest) {
           const cgPolicy = cgPolicyForBar;
           const fullPrompt = [cgPolicy.styleNote, parsedCgCue.brief].filter(Boolean).join('\n\n');
           if (cgPolicy.provider === 'host-native') {
-            if (!codex) {
-              initialAutoCgAsset = queueOrPendingCgOnFloor(store, {
-                campaignId: camp.id,
-                branchId: branch.id,
-                floor: turn.floor,
-                status: 'queued',
-                provider: 'host-native',
-                prompt: parsedCgCue.brief,
-                caption: parsedCgCue.caption,
-                aspectRatio: parsedCgCue.aspectRatio || '16:9',
-                useCardAvatarRef: cgPolicy.useCardAvatarRef,
-                usePinnedRef: Boolean(camp.cgPinnedRefAsset?.file),
-              });
-            }
+            initialAutoCgAsset = queueOrPendingCgOnFloor(store, {
+              campaignId: camp.id,
+              branchId: branch.id,
+              floor: turn.floor,
+              status: 'queued',
+              provider: 'host-native',
+              prompt: parsedCgCue.brief,
+              caption: parsedCgCue.caption,
+              aspectRatio: parsedCgCue.aspectRatio || '16:9',
+              useCardAvatarRef: cgPolicy.useCardAvatarRef,
+              usePinnedRef: Boolean(camp.cgPinnedRefAsset?.file),
+            });
           } else {
             const extProvider = cgPolicy.provider;
             const pendingAsset = queueOrPendingCgOnFloor(store, {
@@ -1585,24 +1357,57 @@ async function handleTool(req: CallToolRequest) {
 
         store.saveBranch(camp.id, {
           ...reconciledCommit.branch,
-          ...(codex && branch.codexTimeline ? {codexTimeline:[...branch.codexTimeline, turn.id]} : {}),
           lastSyncedHeadTurnId: turn.id,
           lastVarsWriteUserTurns: undefined,
           lastVarsWriteAt: undefined,
         });
-        if (!codex) {
-          store.saveCampaign({
-            ...camp,
-            activeBranchId: branch.id,
-            lastSyncedHeadTurnId: turn.id,
-            pinnedTimelineId: undefined,
+        store.saveCampaign({
+          ...camp,
+          activeBranchId: branch.id,
+          lastSyncedHeadTurnId: turn.id,
+          pinnedTimelineId: undefined,
+        });
+
+        // Keep branch `state/` workspace & read-only `history/` projection in exact sync
+        try {
+          writeBranchStateWorkspaceFromVars(store, camp.id, branch.id, processed.vars);
+          const nextAncestryTurns = amendTarget
+            ? allAncestry.map((t) => (t.id === amendTarget.id ? turn : t))
+            : [...allAncestry, turn];
+          const oocExcerpts = effConvId
+            ? extractOocExcerptsFromTranscript(
+                resolvedTool.transcriptPath || branch.transcriptPath,
+                effConvId,
+                40,
+              )
+            : [];
+          syncBranchHistoryProjection({
+            store,
+            campaign: camp,
+            branch,
+            allAncestryTurns: nextAncestryTurns,
+            oocExcerpts,
           });
+        } catch {
+          // non-fatal workspace/history sync
         }
         if (effConvId) {
-          if (!codex) {
-            recordPendingCommit(effConvId, turn.id);
-            store.markConversationTurnFinished(effConvId);
-          }
+          recordPendingCommit(effConvId, turn.id);
+          const persistedKeys = new Set(workspaceResolved.nextPersisted.map((p) => p.key));
+          const ephemeralPanels = panels.filter((p) => {
+            const k = p.key?.trim();
+            return !k || !persistedKeys.has(k);
+          });
+          recordRecentTurnCommit(store.dataDir, {
+            conversationId: effConvId,
+            campaignId: camp.id,
+            branchId: branch.id,
+            turnId: turn.id,
+            floor: turn.floor,
+            arcNumber: turn.arc,
+            ephemeralPanels,
+          });
+          store.markConversationTurnFinished(effConvId);
           store.upsertCampaignSession(camp.id, {
             conversationId: effConvId,
             arcNumber: branch.arcNumber,
@@ -1616,15 +1421,6 @@ async function handleTool(req: CallToolRequest) {
           });
         }
         invalidateDataWarningsCache();
-
-        if (codex) {
-          // Codex feeds structuredContent back into the model. Do not echo the
-          // story, variable snapshot or presentation data after every commit.
-          bumpStateMutationNonce();
-          return {
-            content: [{ type: 'text', text: `第 #${turn.floor} 楼已${amendTarget ? '修订' : '归档'} [id:${turn.id}]。本轮结束。` }],
-          };
-        }
 
         const badge = [
           turn.status?.location,
@@ -1702,10 +1498,7 @@ async function handleTool(req: CallToolRequest) {
       }
 
       case 'rp_recall_floors': {
-        const { campaign: camp, branch } = codex ?? (editorHost
-          ? resolveCampaignOrThrowForApp(args) : resolveBranchForModelTool(args, routingTicket));
-        if (!branch || (editorHost && args.branchId && branch.id !== args.branchId)) throw new Error('未找到指定分支。');
-        if (editorHost && !args.branchId && store.listBranches(camp.id).length > 1) throw new Error('该剧目存在多条分支，请指定 branchId。');
+        const { campaign: camp, branch } = resolveBranchForModelTool(args, routingTicket);
         const { allAncestryTurns } = getBranchAncestryTurns({ store, campaign: camp, branch });
 
         const parsedFloors = parseFloorsArg(args.floors ?? args.floorNumbers);
@@ -1762,9 +1555,7 @@ async function handleTool(req: CallToolRequest) {
           const convState = branch.conversationId
             ? hookState.conversations[branch.conversationId]
             : undefined;
-          const oocExcerpts = branch.conversationId?.startsWith('codex:')
-            ? await codexDiscussions(store,branch.conversationId)
-            : extractOocExcerptsFromTranscript(
+          const oocExcerpts = extractOocExcerptsFromTranscript(
             branch.transcriptPath || convState?.transcriptPath,
             branch.conversationId,
             40,
@@ -1817,20 +1608,31 @@ async function handleTool(req: CallToolRequest) {
           maxAncestryFloor > 0
             ? `（当前分支已归档楼层范围：#${minAncestryFloor}–#${maxAncestryFloor}，共 ${allAncestryTurns.length} 楼）`
             : '（当前分支尚无已归档楼层）';
+        let recallText = res.formattedText || `未检索到匹配的楼层或 OOC 记录${rangeHint}。`;
+        if (res.hits.length > 0) {
+          const floorPaths = Array.from(
+            new Set(
+              res.hits
+                .filter((h) => !h.turn.id.startsWith('ooc_transcript_'))
+                .map((h) => `#${h.turn.floor} -> \`${branchHistoryFloorFile(store, camp.id, branch.id, h.turn.floor)}\``),
+            ),
+          ).slice(0, 6);
+          if (floorPaths.length > 0) {
+            recallText += `\n\n[直读原楼路径（可 read_file 无截断精读）] ${floorPaths.join(' | ')}`;
+          }
+        }
         return {
           content: [
             {
               type: 'text',
-              text: res.formattedText || `未检索到匹配的楼层或 OOC 记录${rangeHint}。`,
+              text: recallText,
             },
           ],
         };
       }
 
       case 'rp_search_lore': {
-        const resolved = codex ?? (editorHost
-          ? resolveCampaignOrThrowForApp(args)
-          : resolveBranchForModelTool(args, routingTicket));
+        const resolved = resolveBranchForModelTool(args, routingTicket);
         const { campaign: camp } = resolved;
         const card = camp.cardId ? store.getCard(camp.cardId) : null;
         const wbs = camp.activeWorldbookIds
@@ -1871,12 +1673,10 @@ async function handleTool(req: CallToolRequest) {
         // Record actively queried entries for `/compact` lore-used summary AND sync full-content
         // reads into `injectedLoreUids` / `injectedLoreTokens` so PreInvocation never duplicate-injects
         // worldbook entries the agent has already read via `rp_search_lore`.
-        if (!editorHost && !codex && res.matchedEntries && res.matchedEntries.length > 0) {
+        if (res.matchedEntries && res.matchedEntries.length > 0) {
           const convId =
-            ('conversationId' in resolved && typeof resolved.conversationId === 'string'
-              ? resolved.conversationId
-              : undefined) ||
-            ('branch' in resolved ? resolved.branch?.conversationId : undefined) ||
+            resolved.conversationId ||
+            resolved.branch?.conversationId ||
             routingTicket?.conversationId;
           if (convId) {
             const convState = store.getConversationHookState(convId);
@@ -1931,11 +1731,26 @@ async function handleTool(req: CallToolRequest) {
           }
         }
 
-        return { content: [{ type: 'text', text: res.formattedText }] };
+        let loreText = res.formattedText;
+        if (res.matchedEntries && res.matchedEntries.length > 0) {
+          const loreFileMap = collectLoreEntryFilePaths(store, card, wbs);
+          const fileHints = res.matchedEntries
+            .map((m) => {
+              const fp = loreFileMap.get(m.key);
+              return fp ? `${m.comment} -> \`${fp}\`` : null;
+            })
+            .filter((x): x is string => Boolean(x))
+            .slice(0, 6);
+          if (fileHints.length > 0) {
+            loreText += `\n\n[直读文件路径（可 read_file 无截断精读）] ${fileHints.join(' | ')}`;
+          }
+        }
+
+        return { content: [{ type: 'text', text: loreText }] };
       }
 
       case 'rp_ext_call': {
-        const { campaign: camp, branch } = codex ?? resolveBranchForModelTool(args, routingTicket, {
+        const { campaign: camp, branch } = resolveBranchForModelTool(args, routingTicket, {
           forbidUnboundTicketOverride: true,
         });
         const cfg = store.getConfig();
@@ -2001,10 +1816,6 @@ async function handleTool(req: CallToolRequest) {
       }
 
       case 'rp_list_sessions': {
-        if (codex) {
-          const { listCodexSessions } = await import('../shared/codex-timeline.js');
-          return {content:[{type:'text',text:listCodexSessions(store,codex.source.threadId,args.allCampaigns===true)}]};
-        }
         const cfg = store.getConfig();
         const hookState = store.getHookState();
         const cardsById = new Map(store.listCards().map((c) => [c.id, c.name]));
@@ -2014,7 +1825,7 @@ async function handleTool(req: CallToolRequest) {
           routingTicket?.campaignId ||
           '';
         const targetCamps =
-          args.allCampaigns === true || (editorHost && !requestedId)
+          args.allCampaigns === true
             ? allCamps
             : requestedId
               ? allCamps.filter((c) => c.id === requestedId)
@@ -2037,8 +1848,8 @@ async function handleTool(req: CallToolRequest) {
           };
         });
 
-        const turnCtx = editorHost ? null : store.getActiveTurnContext();
-        const activeCamp = editorHost ? null : targetCamps[0];
+        const turnCtx = store.getActiveTurnContext();
+        const activeCamp = targetCamps[0];
         const currentConversationId =
           routingTicket?.conversationId ||
           (typeof args.conversationId === 'string' && args.conversationId.trim()) ||
@@ -2211,108 +2022,6 @@ async function handleTool(req: CallToolRequest) {
         };
       }
 
-      case 'rp_read_reference': {
-        const refsDir = path.join(store.dataDir, 'references');
-        const relPath = typeof args.relPath === 'string' ? args.relPath.trim() : '';
-        const action =
-          args.action === 'list' || args.action === 'read'
-            ? args.action
-            : relPath
-              ? 'read'
-              : 'list';
-
-        if (action === 'list') {
-          const files = listReferenceFiles(refsDir);
-          const text =
-            files.length === 0
-              ? 'data/references/ 目录下暂无可读参考文件（支持 .txt / .md / .json）。'
-              : [
-                  `# Reference Files (${files.length})`,
-                  '',
-                  ...files.map((f) => `- \`${f.relPath}\` (${f.sizeBytes} bytes)`),
-                ].join('\n');
-          return {
-            content: [{ type: 'text', text }],
-            structuredContent: { action: 'list', files },
-          };
-        }
-
-        if (!relPath) {
-          throw new Error('读取参考文件时 relPath 不能为空（列出目录请传 action: "list"）');
-        }
-        const rawMode = typeof args.mode === 'string' ? args.mode : undefined;
-        const mode: ReferenceReadMode | undefined =
-          rawMode === 'outline' ||
-          rawMode === 'chapter' ||
-          rawMode === 'excerpt' ||
-          rawMode === 'search'
-            ? rawMode
-            : undefined;
-        const chapterIndex = toFiniteNumber(args.chapterIndex);
-        const startChar = toFiniteNumber(args.startChar);
-        const maxChars = toFiniteNumber(args.maxChars);
-        const query = typeof args.query === 'string' ? args.query : undefined;
-
-        const result = readReferenceFile(refsDir, relPath, {
-          ...(mode ? { mode } : {}),
-          ...(chapterIndex !== undefined ? { chapterIndex: Math.floor(chapterIndex) } : {}),
-          ...(startChar !== undefined ? { startChar: Math.floor(startChar) } : {}),
-          ...(maxChars !== undefined ? { maxChars: Math.floor(maxChars) } : {}),
-          ...(query !== undefined ? { query } : {}),
-        });
-
-        // Record actively queried reference files for `/compact` index
-        if (!editorHost && !codex) {
-          try {
-            const convId =
-              routingTicket?.conversationId ||
-              store.getActiveTurnContext()?.conversationId;
-            if (convId) {
-              const convState = store.getConversationHookState(convId);
-              if (convState) {
-                const prevRefs = Array.isArray(convState.queriedReferencesLog)
-                  ? [...convState.queriedReferencesLog]
-                  : [];
-                const idx = prevRefs.findIndex((r) => r.relPath === relPath);
-                const newQuery = query?.trim() ? query.trim().slice(0, 60) : '';
-                const existingQuery = idx >= 0 ? (prevRefs[idx].query || '').trim() : '';
-                let mergedQuery = existingQuery;
-                if (newQuery) {
-                  if (!existingQuery) {
-                    mergedQuery = newQuery;
-                  } else {
-                    const parts = existingQuery.split(' / ').map((s) => s.trim()).filter(Boolean);
-                    if (!parts.includes(newQuery)) {
-                      parts.push(newQuery);
-                    }
-                    mergedQuery = parts.join(' / ').slice(0, 90);
-                  }
-                }
-                const rec = {
-                  relPath,
-                  ...(mergedQuery ? { query: mergedQuery } : {}),
-                  turnNum: convState.turnCounter,
-                };
-                if (idx >= 0) {
-                  prevRefs[idx] = rec;
-                } else {
-                  prevRefs.push(rec);
-                }
-                convState.queriedReferencesLog = prevRefs.slice(-20);
-                store.saveConversationHookState(convId, convState);
-              }
-            }
-          } catch {
-            // non-fatal
-          }
-        }
-
-        return {
-          content: [{ type: 'text', text: result.previewText }],
-          structuredContent: { ...result },
-        };
-      }
-
       case 'rp_validate_data': {
         const issues = validateDataDirectory(store.dataDir);
         rt.cachedDataWarnings = { at: Date.now(), value: issues };
@@ -2341,24 +2050,11 @@ async function handleTool(req: CallToolRequest) {
       isError: true,
       content: [{ type: 'text', text: `Error: ${msg}` }],
     };
-  } finally {
-    release?.();
   }
 }
 
 async function main() {
-  if (readerThread) {
-    readSession(store, readerThread); // validate the explicit thread before opening a port
-    const { startReader } = await import('./codex-reader.js');
-    const reader = await startReader(store, readerThread, readReaderHtmlCached(), (action,payload) =>
-      handleTool({method:'tools/call',params:{name:'rp_app_dispatch',arguments:{action,payload}}}));
-    const shutdown = () => { reader.server.close(); };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
-    process.stdout.write(reader.url + '\n');
-    return;
-  }
-  server.setRequestHandler(CallToolRequestSchema,handleTool);
+  server.setRequestHandler(CallToolRequestSchema, handleTool);
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

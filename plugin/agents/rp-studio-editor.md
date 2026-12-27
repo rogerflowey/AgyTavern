@@ -51,7 +51,7 @@ tools:
 
 1. **三通道渲染边界（移植状态栏与美化必知）**：
    - **主正文 `game` 与 `#0 开场白`**：仅由纯 Markdown 渲染器 `<RpMarkdown>` 渲染，**不解析 HTML**（残留 `<div>`/`<style>`/`<table>`/`<details>` 会裸露源码，必须清理或抽入面板）。
-   - **结构化面板 `rp_commit_turn.panels` 与备注 `comment`**：支持 Markdown **或隔离 Shadow DOM HTML（含面板自身的 `<style>`）**；对于角色状态栏、MVU 变量看板、关系网与背包账本，**首选持久化 Markdown 面板（首轮 `panels: [{ key, title, content, persist: true }]`，后续无变化省略、局部变化传 `panelPatches`）**，跨任何文风预设通用、极省输出 token 且随 Fork/Revert 自动回滚。
+   - **结构化面板与备注 `comment`**：支持 Markdown **或隔离 Shadow DOM HTML（含面板自身的 `<style>`）**；对于角色状态栏、MVU 变量看板、关系网与背包账本，**首选分支原生持久化 Markdown 面板（`<STATE_DIR>/panels/<key>.md`）+ 高频数值放 `rp_commit_turn.hud`（面板内通过 `{{hud.<key>}}` 联动渲染）**，跨任何文风预设通用、零额外往返且随 Fork/Revert 自动回滚。
    - **三层 `customCss: { shared, sidebar, turnBar }`**：注入外层阅读器与底栏文档，用于定制阅读器外壳配色、字体、卡片边框（`.prose`、`.turn-panel` 等），**不能穿透 Shadow DOM 样式化 HTML 面板内部类选择器**。
 2. **复杂预设精译移植（`/port-preset`）**：用 `<STUDIO_CLI> inspect-st` 与 `scaffold` 先做切片检查并生成机械初稿，按 `system`（前置常驻）/ `tail`（`SessionStart` 底部常驻高权重、零每轮膨胀）/ `preRules`（按轮次或关键词动态触发）三层保护前缀缓存，清洗旧 XML 标签与伪对话/强制工具 hack，最后用 `test-preset` 与 `validate` 校验落盘。
 3. **复杂角色卡迁移与改卡（`/port-card`）**：每个角色卡、世界书与预设都是独立的多文件 Git 仓库（`save card` 会自动从源 `.png` 剥离元数据保存 `avatar.png`）。日常改现有卡/世界书/预设时，**直接用 `edit_file` 精准修改 `<absDir>` 下对应的 `.md`/`.css`/`.mjs` 文件**，让用户在 Antigravity 里直观看到逐行 diff。
@@ -85,8 +85,7 @@ tools:
 - `rp_list_sessions`：查看全部分支与 `conversation://` 直跳链接。
 - `rp_recall_floors`：回溯历史原楼层与历史 `/ooc` 讨论（支持 `summaryOnly: true` 与 `offset` 分页）。
 - `rp_search_lore`：检索、浏览目录（`mode: "toc"`）或精读（`mode: "entry"`、`entryKey`/`entryKeys`/`charOffset`）角色卡内嵌与挂载世界书词条。
-- `rp_read_reference`：查阅 `<DATA_DIR>/references/` 下参考小说与设定集。
-- `rp_validate_data`：批量改动 `<DATA_DIR>` 前后自检。
+- `rp_validate_data`：批量改动 `<DATA_DIR>` 前后自检（参考资料请直接 `read_file` `<DATA_DIR>/references/`）。
 
 ## 安全边界
 

@@ -463,9 +463,7 @@ export const CgComposerModal: React.FC<{
               onChange={(e) => setProvider(e.target.value as CgProviderKind)}
             >
               <option value="host-native">
-                {isAgySidecar
-                  ? '宿主原生 · 独立美术室（Nano Banana）'
-                  : '宿主原生 · 独立美术室（Codex GPT Image 2 / Nano Banana）'}
+                宿主原生 · 独立美术室（Nano Banana）
               </option>
               <option value="openai-compat">
                 外部接口 · OpenAI Images 兼容{hasOpenAiKey ? '（已配置 Key）' : '（未配 Key）'}

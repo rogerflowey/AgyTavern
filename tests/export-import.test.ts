@@ -1097,7 +1097,6 @@ describe('AgyTavern Export & Import', () => {
         ...rootBranch,
         conversationId: 'local-host-conv-1',
         transcriptPath: '/local/secret/transcript.jsonl',
-        codexTimeline: ['turn_a'],
       });
 
       const t1 = storeA.appendTurn(
@@ -1110,7 +1109,6 @@ describe('AgyTavern Export & Import', () => {
           comment: '开局氛围',
           branchId: rootBranch.id,
           conversationId: 'local-host-conv-1',
-          codex: { threadId: 't-local', turnId: 'u-local', callId: 'c-local' },
           cgCue: { brief: '雨夜旧港口钟楼门前', aspectRatio: '16:9' },
         },
         1,
@@ -1222,7 +1220,6 @@ describe('AgyTavern Export & Import', () => {
       for (const b of branchesB) {
         expect(b.conversationId).toBeUndefined();
         expect(b.transcriptPath).toBeUndefined();
-        expect(b.codexTimeline).toBeUndefined();
       }
       const forkB = branchesB.find((b) => b.id === forkBranch.id)!;
       expect(forkB.forkedFromTurnId).toBe(t1Amend.id);
@@ -1230,7 +1227,6 @@ describe('AgyTavern Export & Import', () => {
       const turnsB = storeB.readArcTurns(campB.id, 1);
       expect(turnsB.map((t) => t.id)).toEqual([t1.id, t1Amend.id]);
       expect(turnsB[0].conversationId).toBeUndefined();
-      expect(turnsB[0].codex).toBeUndefined();
       expect(turnsB[0].cgCue?.brief).toBe('雨夜旧港口钟楼门前');
       expect(turnsB[1].amendsTurnId).toBe(t1.id);
       expect(turnsB[1].parentTurnId).toBe(t1.id);

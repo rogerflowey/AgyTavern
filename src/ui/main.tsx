@@ -82,7 +82,6 @@ function AgyTavernApp() {
   const [canSendMessage, setCanSendMessage] = useState(false);
   const [canSwitchConversation, setCanSwitchConversation] = useState(false);
   const [canOpenFile, setCanOpenFile] = useState(false);
-  const wantsCodexTargetRef = useRef(false);
   const [state, setState] = useState<StudioState | null>(null);
   const [tab, setTab] = useState<TabKey>('reader');
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('general');
@@ -693,7 +692,6 @@ function AgyTavernApp() {
         setCanSendMessage(caps.canSendMessage);
         setCanSwitchConversation(caps.canSwitchConversation);
         setCanOpenFile(caps.canOpenFile);
-        wantsCodexTargetRef.current = caps.wantsCodexTarget;
         sidecarConvIdRef.current = transport.getConversationId();
         if (!hasStateRef.current) {
           setLoadPhase('syncing');
@@ -1136,7 +1134,7 @@ function AgyTavernApp() {
   useEffect(() => {
     if (!connected || !state || didAutoUpdateCheckRef.current) return;
     didAutoUpdateCheckRef.current = true;
-    if (state.config.autoCheckUpdates === false || state.codexReader) return;
+    if (state.config.autoCheckUpdates === false) return;
     const t = window.setTimeout(() => {
       void runUpdateCheck(false);
     }, 1200);
@@ -1259,8 +1257,7 @@ function AgyTavernApp() {
   const sendToChat = useCallback(
     async (text: string) => {
       const transport = transportRef.current;
-      const inCodexGlobalView = Boolean(state?.codexReader && !state.foregroundConversation);
-      if (!transport || !canSendMessage || inCodexGlobalView) {
+      if (!transport || !canSendMessage) {
         await copyText(
           text,
           hostMode === 'agy-sidecar'
@@ -1272,30 +1269,19 @@ function AgyTavernApp() {
       if (sendingChat) return;
       setSendingChat(true);
       try {
-        await transport.sendMessage(text, {
-          ...(state?.codexReader && wantsCodexTargetRef.current
-            ? {
-                codexTarget: {
-                  campaignId: state.activeCampaign?.id || '',
-                  branchId: state.activeBranch?.id || '',
-                  head: state.currentArcTurns.at(-1)?.id || state.priorArcTurns.at(-1)?.id || '',
-                },
-              }
-            : {}),
-        });
+        await transport.sendMessage(text);
       } catch (err) {
         showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'error');
       } finally {
         window.setTimeout(() => setSendingChat(false), 600);
       }
     },
-    [canSendMessage, copyText, hostMode, sendingChat, showToast, state],
+    [canSendMessage, copyText, hostMode, sendingChat, showToast],
   );
 
   const camp = state?.activeCampaign || null;
   const isAgySidecar = hostMode === 'agy-sidecar' || Boolean(state?.agySidecar);
-  const hasCodexThread = Boolean(state?.codexReader && state?.foregroundConversation);
-  const hasBoundHostSurface = Boolean(canSendMessage || hasCodexThread || isAgySidecar);
+  const hasBoundHostSurface = Boolean(canSendMessage || isAgySidecar);
   const canBindCurrentChat = Boolean(
     hasBoundHostSurface && state?.foregroundConversation?.bindable,
   );
@@ -1390,6 +1376,7 @@ function AgyTavernApp() {
         t.status?.outfit || '',
         t.status?.summary || '',
         ...Object.entries(t.tags || {}).map(([k, v]) => `${k}：${v}`),
+        ...Object.entries(t.hud || {}).map(([k, v]) => `${k}：${v}`),
         ...(t.panels || []).map((p) => `${p.title}\n${p.content}`),
       ]
         .join('\n')
@@ -2170,10 +2157,7 @@ function AgyTavernApp() {
             >
               {!camp ? (
                 state.cards.length > 0 || state.campaigns.length > 0 ? (() => {
-                  const isCodex = Boolean(state.codexReader);
-                  const isGlobalView = isCodex
-                    ? !state.foregroundConversation
-                    : !isAgySidecar && !canSendMessage;
+                  const isGlobalView = !isAgySidecar && !canSendMessage;
                   const isBlankSidecarDraft = Boolean(isAgySidecar && !state.foregroundConversation);
                   const fgBoundCampId =
                     !canBindCurrentChat && state.foregroundConversation?.campaignId
@@ -2188,7 +2172,7 @@ function AgyTavernApp() {
                       !state.foregroundConversation.campaignId &&
                       !state.foregroundConversation.bindable,
                   );
-                  const needsRpMount = Boolean(!isCodex && !isAgySidecar && canSendMessage && !state.foregroundConversation);
+                  const needsRpMount = Boolean(!isAgySidecar && canSendMessage && !state.foregroundConversation);
                   const lobbyTitle = isGlobalView
                     ? '✦ AgyTavern 资产库 & 存档浏览'
                     : canBindCurrentChat
@@ -2203,9 +2187,7 @@ function AgyTavernApp() {
                   const lobbyTag = isGlobalView
                     ? '全局视图 · 仅浏览'
                     : canBindCurrentChat
-                      ? isCodex
-                        ? '✦ Codex 线程已就绪'
-                        : '✦ 会话已同步'
+                      ? '✦ 会话已同步'
                       : fgBoundCampId
                         ? '仅浏览其他存档'
                         : isExistingNonRpChat
@@ -2214,19 +2196,13 @@ function AgyTavernApp() {
                             ? '空白草稿 · 待机'
                             : '待机中';
                   const lobbyDesc = isGlobalView
-                    ? isCodex
-                      ? '全局视图：可管理角色卡、世界书、预设与 CSS，或点下方「浏览」阅读历史存档。开新局请在 Codex 游玩项目新建空白线程并发送 /rp。'
-                      : '全局视图：可管理角色卡、世界书、预设与 CSS，或点下方「浏览」阅读历史存档。开新局请在左侧新建空白对话（Agent 选 rp-director）并发送 /rp。'
+                    ? '全局视图：可管理角色卡、世界书、预设与 CSS，或点下方「浏览」阅读历史存档。开新局请在左侧新建空白对话（Agent 选 rp-director）并发送 /rp。'
                     : canBindCurrentChat
-                      ? isCodex
-                        ? '当前 Codex 线程已就绪：点角色卡的「▶ 新开并启动」或「💬 筹备」（先 OOC 讨论再开演）即可开局，发首句前可随时换卡或改设定。'
-                        : '当前对话已就绪：点角色卡的「▶ 新开并启动」或「💬 筹备」（先 OOC 讨论再开演）即可开局，发首句前可随时换卡或改设定。'
+                      ? '当前对话已就绪：点角色卡的「▶ 新开并启动」或「💬 筹备」（先 OOC 讨论再开演）即可开局，发首句前可随时换卡或改设定。'
                       : fgBoundCampId
-                        ? `当前${isCodex ? ' Codex 线程' : '左侧对话'}正在进行「${fgBoundCamp?.name || fgBoundCampId}」，同一对话内不能另开新局或切换剧目；可点下方「浏览」查看其他存档，或回到当前剧目。`
+                        ? `当前左侧对话正在进行「${fgBoundCamp?.name || fgBoundCampId}」，同一对话内不能另开新局或切换剧目；可点下方「浏览」查看其他存档，或回到当前剧目。`
                         : isExistingNonRpChat
-                          ? isCodex
-                            ? '当前 Codex 线程已有其他对话记录。可以继续浏览历史存档或管理设定；开新局请新建空白线程并发送 /rp。'
-                            : '新局只能在空白对话中开启。可以继续浏览历史存档或管理设定；开新局请点左侧 + New Conversation 新建空白对话并发送 /rp。'
+                          ? '新局只能在空白对话中开启。可以继续浏览历史存档或管理设定；开新局请点左侧 + New Conversation 新建空白对话并发送 /rp。'
                           : isBlankSidecarDraft
                             ? '当前是空白新对话。请在左侧发送 /rp，侧边栏会自动同步并解锁选卡开局；也可以先管理角色卡或打开旧存档。'
                             : '当前对话未启用 AgyTavern，不影响日常使用。若左侧是空白对话（Agent 选 rp-director），发送 /rp 即可选卡开局：';
@@ -2424,7 +2400,6 @@ function AgyTavernApp() {
                                   </button>
                                   {canSwitchConversation &&
                                     r.boundConversationId &&
-                                    !r.boundConversationId.startsWith('codex:') &&
                                     r.boundConversationId !== state.foregroundConversation?.conversationId && (
                                       <button
                                         type="button"
@@ -2494,15 +2469,7 @@ function AgyTavernApp() {
                       <strong>内置预设</strong>：已内置叙事预设，可在「预设」页微调或导入酒馆预设。
                     </li>
                     <li>
-                      {state.codexReader ? (
-                        <>
-                          <strong>新建空白 Codex 线程</strong>：在游玩项目发送 <code>/rp</code> 打开阅读器，选卡点「▶ 新开并启动」即可开玩！
-                        </>
-                      ) : (
-                        <>
-                          <strong>左侧新建空白对话</strong>：Agent 切为 <code>rp-director</code>，发送 <code>/rp</code> 并在右侧选卡点「▶ 新开并启动」即可开玩！
-                        </>
-                      )}
+                      <strong>左侧新建空白对话</strong>：Agent 切为 <code>rp-director</code>，发送 <code>/rp</code> 并在右侧选卡点「▶ 新开并启动」即可开玩！
                     </li>
                   </ol>
 
@@ -3430,12 +3397,8 @@ function AgyTavernApp() {
                           </div>
                           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.65 }}>
                             {canBindCurrentChat
-                              ? state.codexReader
-                                ? '点击上方按钮即可在当前线程续接此存档。'
-                                : '点击上方按钮即可在当前对话续接此存档。'
-                              : state.codexReader
-                                ? '此存档尚未绑定对话（例如导入的 SillyTavern 聊天记录或备份包）。如需续玩，请在游玩项目新建空白 Codex 线程发送 /rp，再点击「续接此档」。'
-                                : '此存档尚未绑定对话（例如导入的 SillyTavern 聊天记录或备份包）。如需续玩，请先在左侧新建空白对话（Agent 选 rp-director）发送 /rp，再点击「续接此档」。'}
+                              ? '点击上方按钮即可在当前对话续接此存档。'
+                              : '此存档尚未绑定对话（例如导入的 SillyTavern 聊天记录或备份包）。如需续玩，请先在左侧新建空白对话（Agent 选 rp-director）发送 /rp，再点击「续接此档」。'}
                           </p>
                         </>
                       ) : (
@@ -3443,30 +3406,20 @@ function AgyTavernApp() {
                           <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 4 }}>
                             <h3 style={{ margin: 0 }}>👀 只读浏览模式</h3>
                             <div className="row" style={{ gap: 6 }}>
-                              {canSwitchConversation &&
-                                viewedCampaignMeta?.boundConversationId &&
-                                !viewedCampaignMeta.boundConversationId.startsWith('codex:') && (
-                                  <button
-                                    type="button"
-                                    className="btn sm primary"
-                                    onClick={() => openConversation(viewedCampaignMeta.boundConversationId!)}
-                                  >
-                                    ↗ 前往原对话
-                                  </button>
-                                )}
+                              {canSwitchConversation && viewedCampaignMeta?.boundConversationId && (
+                                <button
+                                  type="button"
+                                  className="btn sm primary"
+                                  onClick={() => openConversation(viewedCampaignMeta.boundConversationId!)}
+                                >
+                                  ↗ 前往原对话
+                                </button>
+                              )}
                               <span className="tag">已绑定其他对话</span>
                             </div>
                           </div>
                           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.65 }}>
-                            {state.codexReader ? (
-                              <>
-                                此剧目已绑定到另一条对话，不能在当前线程中重复启动。切回原对话即可继续本局；要开新局请新建空白 Codex 线程并发送 <code>/rp</code>。
-                              </>
-                            ) : (
-                              <>
-                                此剧目已绑定到另一条对话，不能在当前视图中重复启动。切回原对话即可继续本局；要开新局请新建空白对话（<code>rp-director</code>）并发送 <code>/rp</code>。
-                              </>
-                            )}
+                            此剧目已绑定到另一条对话，不能在当前视图中重复启动。切回原对话即可继续本局；要开新局请新建空白对话（<code>rp-director</code>）并发送 <code>/rp</code>。
                           </p>
                         </>
                       )}
@@ -3546,6 +3499,7 @@ function AgyTavernApp() {
                         options: turn.options,
                         status: turn.status,
                         tags: turn.tags,
+                        hud: turn.hud,
                         panels: turn.panels,
                         amendMode: turn.amendMode,
                         amendAnchor: turn.amendAnchor,
@@ -4052,13 +4006,9 @@ function AgyTavernApp() {
                                 </button>
                                 <span
                                   className="amend-limit-hint"
-                                  title={
-                                    state.codexReader
-                                      ? '完整回退或分叉请用 Codex 的 Fork / Revert，阅读器会自动同步'
-                                      : '插件无法修改左侧历史消息；完整回退或删楼请在左侧消息上点 Fork / Revert'
-                                  }
+                                  title="插件无法修改左侧历史消息；完整回退或删楼请在左侧消息上点 Fork / Revert"
                                 >
-                                  {state.codexReader ? '彻底回退/分叉请用 Codex Fork·Revert' : '彻底删楼/回退请用左侧 Fork·Revert'}
+                                  彻底删楼/回退请用左侧 Fork·Revert
                                 </span>
                               </div>
                             )}
@@ -4140,7 +4090,7 @@ function AgyTavernApp() {
                               )}
                             {isLast && !isViewingOldRev && viewingRev.options.length > 0 && (() => {
                               const isFreshForkZeroTurns = Boolean(
-                                !state.codexReader && state.activeBranch?.kind === 'fork' &&
+                                state.activeBranch?.kind === 'fork' &&
                                   state.activeBranch.forkedFromFloor !== undefined &&
                                   turn.floor <= state.activeBranch.forkedFromFloor,
                               );
@@ -4215,23 +4165,11 @@ function AgyTavernApp() {
                           {formatBranchLabel(state.activeBranch?.label, camp.arcNumber, true)}」
                         </strong>
                         <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
-                          {state.codexReader ? (
-                            <>
-                              在 Codex 游玩项目新建线程并绑定本剧目即可继续（自动带上剧情档案
-                              {state.handoffTail && state.handoffTail.length > 0
-                                ? ` + 最近 ${state.handoffTail.length} 轮原文`
-                                : ''}
-                              ），新楼层会接在下方。
-                            </>
-                          ) : (
-                            <>
-                              在左侧新建一条对话（选 <code>rp-director</code>）即可继续（自动带上剧情档案
-                              {state.handoffTail && state.handoffTail.length > 0
-                                ? ` + 最近 ${state.handoffTail.length} 轮原文`
-                                : ''}
-                              ），新楼层会接在下方。
-                            </>
-                          )}
+                          在左侧新建一条对话（选 <code>rp-director</code>）即可继续（自动带上剧情档案
+                          {state.handoffTail && state.handoffTail.length > 0
+                            ? ` + 最近 ${state.handoffTail.length} 轮原文`
+                            : ''}
+                          ），新楼层会接在下方。
                         </div>
                       </div>
                     </div>

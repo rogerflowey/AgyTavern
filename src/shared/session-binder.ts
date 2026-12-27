@@ -7,10 +7,25 @@ import {
   substituteBasicMacros,
 } from './prompt-engine.js';
 import { listReferenceFiles } from './reference-reader.js';
+import { readBranchClearanceFromVars } from './reference-gate.js';
 import { runSessionStartProcessor } from './processor.js';
 import { listAvailableExtensions } from './extensions.js';
-import { buildBranchTreeSummaries, formatBranchLabel } from './branch-engine.js';
-import { isSessionStartLostAfterRewind, readTranscriptTelemetry } from './telemetry.js';
+import {
+  buildBranchTreeSummaries,
+  formatBranchLabel,
+  getBranchAncestryTurns,
+} from './branch-engine.js';
+import {
+  buildDirectorWorkspacePaths,
+  ensureBranchStateWorkspace,
+  syncBranchHistoryProjection,
+  writeBranchStateWorkspaceFromVars,
+} from './branch-workspace.js';
+import {
+  extractOocExcerptsFromTranscript,
+  isSessionStartLostAfterRewind,
+  readTranscriptTelemetry,
+} from './telemetry.js';
 import type { CampaignBranch, CampaignMeta } from './types.js';
 
 export interface HookInjectStep {
@@ -172,6 +187,16 @@ function claimOrCreateBranchForConversation(params: {
             updatedAt: now,
           });
           store.seedForkBranchState(campaign.id, active.id, targetBranch.id);
+          try {
+            writeBranchStateWorkspaceFromVars(
+              store,
+              campaign.id,
+              targetBranch.id,
+              store.getCampaignVars(campaign.id, targetBranch.id),
+            );
+          } catch {
+            // non-fatal
+          }
         }
       } else {
         targetBranch = active;
@@ -412,7 +437,39 @@ export async function bindConversationAndBuildSessionStart(params: {
           presetId: preset?.id || campaign.presetId || cfg.activePresetId,
         });
 
-  const referenceFiles = listReferenceFiles(path.join(store.dataDir, 'references'));
+  const referenceFiles = listReferenceFiles(path.join(store.dataDir, 'references'), {
+    clearance: readBranchClearanceFromVars(campaignVars),
+  });
+
+  // Materialize Agent-Native branch `state/` & read-only `history/` before injecting SessionStart paths
+  try {
+    ensureBranchStateWorkspace(store, campaign.id, branchId, campaignVars);
+    const anc = getBranchAncestryTurns({ store, campaign, branch: targetBranch });
+    const oocExcerpts = targetBranch.conversationId
+      ? extractOocExcerptsFromTranscript(
+          transcriptPath || targetBranch.transcriptPath,
+          targetBranch.conversationId,
+          40,
+        )
+      : [];
+    syncBranchHistoryProjection({
+      store,
+      campaign,
+      branch: targetBranch,
+      allAncestryTurns: anc.allAncestryTurns,
+      oocExcerpts,
+    });
+  } catch {
+    // non-fatal workspace/history materialization
+  }
+
+  const workspacePaths = buildDirectorWorkspacePaths({
+    store,
+    campaign,
+    branch: targetBranch,
+    card,
+    worldbooks,
+  });
 
   const built = buildSessionStartSections({
     campaign,
@@ -426,6 +483,7 @@ export async function bindConversationAndBuildSessionStart(params: {
     referenceFiles,
     outputMode: 'chat_inline',
     branch: targetBranch,
+    workspacePaths,
   });
 
   const processed = await runSessionStartProcessor({
@@ -436,6 +494,12 @@ export async function bindConversationAndBuildSessionStart(params: {
     sections: built.sections,
     branchId,
   });
+
+  try {
+    writeBranchStateWorkspaceFromVars(store, campaign.id, branchId, processed.vars);
+  } catch {
+    // non-fatal
+  }
 
   if (targetBranch.initialVars === undefined) {
     targetBranch = store.saveBranch(campaign.id, {

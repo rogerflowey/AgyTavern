@@ -1,11 +1,16 @@
 import { TavernStore } from '../shared/storage.js';
 import {
   extractLatestTurnFromTranscript,
+  extractOocExcerptsFromTranscript,
   sanitizeHostUserMessage,
   stripLeadingMentionsForCommand,
   stripLegacyStoryWrappers,
 } from '../shared/telemetry.js';
-import { resolveOrRegisterConversationBranch } from '../shared/branch-engine.js';
+import {
+  getBranchAncestryTurns,
+  resolveOrRegisterConversationBranch,
+} from '../shared/branch-engine.js';
+import { syncBranchHistoryProjection } from '../shared/branch-workspace.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
 import { mergeAmendProse } from '../shared/amend.js';
 import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
@@ -105,7 +110,7 @@ export async function runStop(
     }
     return {
       decision: 'continue',
-      reason: `[系统自动补录] 你刚才已在主对话框输出完本轮剧情正文，但漏掉了最后一步调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出任何正文或道歉文字**，现在立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 \`campaignId: "${campaign.id}", branchId: "${branch.id}"\`）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\` 及 \`panels\`/\`panelPatches\`——已有持久化面板无变化直接省略、局部变动仅传 \`panelPatches\`，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`,
+      reason: `[系统自动补录] 你刚才已在主对话框输出完本轮剧情正文，但漏掉了最后一步调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出任何正文或道歉文字**，现在立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 \`campaignId: "${campaign.id}", branchId: "${branch.id}"\`）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\` 等，持久化面板与幕后手记如已在 \`state/\` 文件改过会自动同步，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`,
     };
   }
 
@@ -176,6 +181,7 @@ export async function runStop(
   const nextUser = existingUserClean || cleanCapturedUser;
   let nextComment = target.comment;
   let nextTags = target.tags || {};
+  let nextHud = target.hud ? { ...target.hud } : undefined;
   let nextPanels = target.panels || [];
   let nextVarsSnapshot = target.varsSnapshot;
 
@@ -193,12 +199,16 @@ export async function runStop(
         options: target.options || [],
         comment: target.comment || '',
         tags: { ...nextTags },
+        ...(nextHud ? { hud: { ...nextHud } } : {}),
         panels: [...nextPanels],
       },
     });
     nextGame = stripLegacyStoryWrappers(processed.draft.game);
     nextComment = processed.draft.comment;
     nextTags = processed.draft.tags;
+    nextHud = processed.draft.hud && Object.keys(processed.draft.hud).length > 0
+      ? processed.draft.hud
+      : undefined;
     nextPanels = processed.draft.panels;
     nextVarsSnapshot = processed.vars;
   }
@@ -209,9 +219,29 @@ export async function runStop(
     game: nextGame,
     comment: nextComment,
     ...(Object.keys(nextTags).length > 0 ? { tags: nextTags } : {}),
+    ...(nextHud && Object.keys(nextHud).length > 0 ? { hud: nextHud } : {}),
     ...(nextPanels.length > 0 ? { panels: nextPanels } : {}),
     varsSnapshot: nextVarsSnapshot ? { ...nextVarsSnapshot } : {},
   });
+
+  // Refresh branch read-only history projection now that full streamed prose is backfilled
+  try {
+    const ancestry = getBranchAncestryTurns({ store, campaign, branch });
+    const oocExcerpts = extractOocExcerptsFromTranscript(
+      payload.transcriptPath || branch.transcriptPath || convState?.transcriptPath,
+      payload.conversationId || branch.conversationId,
+      40,
+    );
+    syncBranchHistoryProjection({
+      store,
+      campaign,
+      branch,
+      allAncestryTurns: ancestry.allAncestryTurns,
+      oocExcerpts,
+    });
+  } catch {
+    // non-fatal history projection sync
+  }
 
   if (payload.conversationId && convState?.pendingUserStepIndex !== undefined) {
     delete convState.pendingUserStepIndex;

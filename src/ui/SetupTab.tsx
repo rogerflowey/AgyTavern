@@ -2524,11 +2524,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                       <button
                         className="btn sm"
                         disabled={busy}
-                        title={
-                          state.codexReader
-                            ? '列出所有分支及跳转链接'
-                            : '在主对话框列出所有分支及跳转链接'
-                        }
+                        title="在主对话框列出所有分支及跳转链接"
                         onClick={() =>
                           canSendMessage
                             ? sendToChat('/sessions')
@@ -2672,7 +2668,6 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                                 )}
                                 {canSwitchConversation &&
                                   b.conversationId &&
-                                  !b.conversationId.startsWith('codex:') &&
                                   b.conversationId !== state.foregroundConversation?.conversationId && (
                                     <button
                                       className="btn sm primary"
@@ -2685,10 +2680,10 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                                 {b.conversationId && (
                                   <button
                                     className="btn sm"
-                                    title={`复制直跳链接：${b.conversationId?.startsWith('codex:') ? 'codex://threads/' + b.conversationId.slice(6) : 'conversation://' + b.conversationId}`}
+                                    title={`复制直跳链接：conversation://${b.conversationId}`}
                                     onClick={() =>
                                       copyText(
-                                        `[${camp.name} · ${b.label} (${floorSpan})](${b.conversationId?.startsWith('codex:') ? 'codex://threads/' + b.conversationId.slice(6) : 'conversation://' + b.conversationId})`,
+                                        `[${camp.name} · ${b.label} (${floorSpan})](conversation://${b.conversationId})`,
                                         '已复制跳转链接',
                                       )
                                     }

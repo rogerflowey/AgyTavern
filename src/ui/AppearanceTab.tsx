@@ -307,17 +307,16 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
           ))}
         </div>
 
-        {!state.codexReader && (
-          <div
-            style={{
-              marginTop: 10,
-              padding: '10px 12px',
-              borderRadius: 10,
-              background: 'var(--bg-soft)',
-              border: '1px solid var(--border-main)',
-              fontSize: 12,
-            }}
-          >
+        <div
+          style={{
+            marginTop: 10,
+            padding: '10px 12px',
+            borderRadius: 10,
+            background: 'var(--bg-soft)',
+            border: '1px solid var(--border-main)',
+            fontSize: 12,
+          }}
+        >
             <div className="row" style={{ justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
               <strong style={{ fontSize: 12.5 }}>🖥 Antigravity 宿主联动主题包</strong>
               {hostTheme?.installed ? (
@@ -374,7 +373,6 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
               </span>
             </div>
           </div>
-        )}
       </div>
 
       {/* 2. 3-Layer Custom CSS Studio */}
@@ -626,13 +624,6 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
           <h3 style={{ margin: 0 }}>🔄 版本与更新</h3>
           <span className="tag gold">v{state.serverVersion || UI_CLIENT_VERSION}</span>
         </div>
-        {state.codexReader ? (
-          <p style={{ margin: 0, fontSize: 12, color: 'var(--text-muted)' }}>
-            Codex 阅读器模式下，请在源码目录用 Git 更新后运行{' '}
-            <code>npm run build:server &amp;&amp; npm run build:ui</code>。
-          </p>
-        ) : (
-        <>
         <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
           <label className="check-label" style={{ fontSize: 12 }}>
             <input
@@ -714,8 +705,6 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
               </pre>
             )}
           </div>
-        )}
-        </>
         )}
       </div>
     </>

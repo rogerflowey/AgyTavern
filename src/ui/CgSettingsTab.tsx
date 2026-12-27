@@ -164,7 +164,7 @@ export const CgSettingsTab: React.FC<{
                   <option value="">
                     跟随全局默认（当前：{CG_PROVIDER_SHORT_LABEL[cgStatus?.defaultProvider || 'host-native']}）
                   </option>
-                  <option value="host-native">宿主原生 · 独立美术室（AGY Nano Banana / Codex GPT Image 2）</option>
+                  <option value="host-native">宿主原生 · 独立美术室（Nano Banana）</option>
                   <option value="openai-compat">外部接口 · OpenAI Images 兼容</option>
                   <option value="gemini-api">外部接口 · Gemini Nano Banana API</option>
                 </select>

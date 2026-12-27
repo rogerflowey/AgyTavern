@@ -139,6 +139,11 @@ function buildTurnSearchText(turn: StoryTurn): string {
       parts.push(`${k} ${v}`);
     }
   }
+  if (turn.hud && typeof turn.hud === 'object') {
+    for (const [k, v] of Object.entries(turn.hud)) {
+      parts.push(`${k} ${v}`);
+    }
+  }
   return parts.filter(Boolean).join('\n');
 }
 
@@ -234,6 +239,13 @@ function formatSingleHit(hit: RecallHit, summaryOnly = false, includePanels = fa
       .map(([k, v]) => `${k}=${v}`)
       .join(' | ');
     lines.push(`- **标签**: ${tagStr}`);
+  }
+
+  if (turn.hud && Object.keys(turn.hud).length > 0) {
+    const hudStr = Object.entries(turn.hud)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(' | ');
+    lines.push(`- **实时状态 (HUD)**: ${hudStr}`);
   }
 
   if (turn.userMessage?.trim()) {

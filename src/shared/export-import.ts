@@ -936,7 +936,6 @@ function stripHostBranchFields(branch: CampaignBranch): CampaignBranch {
   const copy: CampaignBranch = { ...branch };
   delete copy.conversationId;
   delete copy.transcriptPath;
-  delete copy.codexTimeline;
   delete copy.lastSyncedHeadTurnId;
   delete copy.lastVarsWriteUserTurns;
   delete copy.lastVarsWriteAt;
@@ -991,7 +990,6 @@ export function exportCampaignBundle(store: TavernStore, campaignId: string): Ag
     const turns = store.readArcTurns(campaign.id, arc).map((t) => {
       const copy: StoryTurn = { ...t };
       delete copy.conversationId;
-      delete copy.codex;
       if (Array.isArray(copy.cgAssets) && copy.cgAssets.length > 0) {
         const bundledAssets = copy.cgAssets.filter(
           (a) => a && a.status === 'ready' && a.file && tryBundleCgFile(a.file),

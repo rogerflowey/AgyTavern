@@ -17,6 +17,14 @@ import {
   toStV2CardPayload,
 } from './export-import.js';
 import { readTranscriptTelemetry } from './telemetry.js';
+import {
+  applyLockTokensToClearance,
+  applyUnlockTokensToClearance,
+  BRANCH_CLEARANCE_VAR_KEY,
+  discoverReferenceGateVaults,
+  readBranchClearanceFromVars,
+  type BranchClearanceState,
+} from './reference-gate.js';
 
 export const RP_SUBCOMMANDS = new Set([
   'help',
@@ -35,6 +43,11 @@ export const RP_SUBCOMMANDS = new Set([
   'note',
   'vars',
   'var',
+  'clearance',
+  'cl',
+  'gate',
+  'unlock',
+  'lock',
   'persona',
   'personas',
   'greeting',
@@ -173,8 +186,10 @@ export function formatRpHelpMarkdown(): string {
     '- `/rp wb` / `/rp wb on|off <编号或名称>` — 查看与挂卸世界书',
     '- `/rp ext` / `/rp ext on|off <ID或编号>` — 查看与挂卸扩展（如 `dice`）',
     '',
-    '**变量、标星、检索与导出**',
+    '**变量、密级门禁、标星、检索与导出**',
     '- `/rp vars` / `/rp vars set <键>=<值>` / `/rp vars del <键>` — 查看与修改当前分支变量',
+    '- `/rp clearance` / `/rp clearance <级数>` / `/rp clearance mode ask|deny` — 查看或调整当前分支参考资料密级与门禁模式',
+    '- `/rp unlock <档案ID|路径|clN>` / `/rp lock <档案ID|路径|clN|all>` — 为当前分支单条或按级解封 / 重新锁定密卷（自动随 Fork / Revert 回滚）',
     '- `/rp star [楼层] [批注]` / `/rp unstar [楼层]` — 给楼层标星或取消标星',
     '- `/rp find <关键词|楼层范围|starred>` — 检索历史楼层（例：`/rp find 1-5`、`/rp find 钥匙`、`/rp find starred`）',
     '- `/rp export [md|novel-html|novel-md|novel-txt|jsonl|bundle|preset|card]` — 导出到 `data/exports/`',
@@ -1011,6 +1026,182 @@ export function executeRpSubcommand(
     return {
       handled: true,
       userMarkdown: `✅ 已导出 **${filename}**（${(written.bytes / 1024).toFixed(1)} KB）至：\n\`${written.savedPath}\`\n\n> 提示：在网页端点任意对话后卡片上的 **⚙ → 检索与导出**，可直接触发浏览器下载到本地。`,
+    };
+  }
+
+  // 15. /rp clearance | cl | gate | unlock | lock (branch-scoped reference secrecy gate)
+  if (
+    sub === 'clearance' ||
+    sub === 'cl' ||
+    sub === 'gate' ||
+    sub === 'unlock' ||
+    sub === 'lock'
+  ) {
+    const curVars = store.getCampaignVars(camp.id, branch.id);
+    const curClearance = readBranchClearanceFromVars(curVars);
+    const refsDir = path.join(store.dataDir, 'references');
+
+    const saveClearanceToBranch = (nextClearance: BranchClearanceState) => {
+      const nextVars = {
+        ...curVars,
+        [BRANCH_CLEARANCE_VAR_KEY]: nextClearance,
+      };
+      store.saveCampaignVars(camp.id, nextVars, branch.id);
+      const anc = getBranchAncestryTurns({ store, campaign: camp, branch });
+      const head = anc.currentArcTurns[anc.currentArcTurns.length - 1];
+      if (head) {
+        store.updateTurnContent(camp.id, head.id, { varsSnapshot: { ...nextVars } });
+        store.saveBranch(camp.id, {
+          ...branch,
+          lastSyncedHeadTurnId: head.id,
+          lastVarsWriteUserTurns: undefined,
+          lastVarsWriteAt: undefined,
+        });
+      } else {
+        store.saveBranch(camp.id, {
+          ...branch,
+          initialVars: { ...nextVars },
+          lastSyncedHeadTurnId: '__root__',
+          lastVarsWriteUserTurns: undefined,
+          lastVarsWriteAt: undefined,
+        });
+      }
+    };
+
+    if (sub === 'unlock') {
+      const tokens = rest.split(/[\s,，]+/).filter(Boolean);
+      if (tokens.length === 0) {
+        return {
+          handled: true,
+          userMarkdown:
+            '用法：`/rp unlock <档案ID|路径|clN>`（例：`/rp unlock C5-13`、`/rp unlock cl3`、`/rp unlock tts-classified/cl4/C4-01.md`）',
+        };
+      }
+      const { next, addedLabels } = applyUnlockTokensToClearance(curClearance, tokens);
+      saveClearanceToBranch(next);
+      return {
+        handled: true,
+        userMarkdown: `🔓 已为当前分支（${branch.label}）解封：**${addedLabels.join('、')}**\n\n- 当前密级：**CL-${next.level}** · 单独解封：${next.unlocked.length > 0 ? next.unlocked.map((u) => `\`${u}\``).join('、') : '无'}`,
+        systemMessage: `[本地密级解封已完成：当前分支密级 CL-${next.level}，已解封 ${addedLabels.join('、')}；请忽略上一条 /rp unlock 命令]`,
+      };
+    }
+
+    if (sub === 'lock') {
+      const tokens = rest.split(/[\s,，]+/).filter(Boolean);
+      if (tokens.length === 0) {
+        return {
+          handled: true,
+          userMarkdown:
+            '用法：`/rp lock <档案ID|路径|clN|all>`（例：`/rp lock C5-13`、`/rp lock cl4`、`/rp lock all`）',
+        };
+      }
+      const { next, removedLabels } = applyLockTokensToClearance(curClearance, tokens);
+      saveClearanceToBranch(next);
+      return {
+        handled: true,
+        userMarkdown:
+          removedLabels.length > 0
+            ? `🔒 已为当前分支（${branch.label}）重新锁定：**${removedLabels.join('、')}**\n\n- 当前密级：**CL-${next.level}** · 单独解封：${next.unlocked.length > 0 ? next.unlocked.map((u) => `\`${u}\``).join('、') : '无'}`
+            : `ℹ️ 当前分支未找到已解封项：${tokens.map((t) => `\`${t}\``).join('、')}。`,
+        systemMessage: `[本地密级锁定已完成：当前分支密级 CL-${next.level}；请忽略上一条 /rp lock 命令]`,
+      };
+    }
+
+    // /rp clearance [level | mode ask|deny | reset]
+    if (!rest) {
+      const vaults = discoverReferenceGateVaults(refsDir, curClearance);
+      const modeText =
+        curClearance.mode === 'deny'
+          ? '🔒 `deny`（严格硬锁：拦截直读，必须 `/rp unlock` 或 `/rp clearance` 授权）'
+          : curClearance.mode === 'ask'
+            ? '🛡️ `ask`（弹窗审批：触发宿主 `force_ask` 确认框，允许后自动记入本分支解封）'
+            : '跟随各目录 `.gate.json` 默认配置（缺省为 `ask` 弹窗审批）';
+      const lines: string[] = [
+        `### 🔒 当前分支密级门禁（${branch.label}）`,
+        `- **当前密级**：\`CL-${curClearance.level}\``,
+        `- **拦截模式**：${modeText}`,
+        `- **单条已解封**：${curClearance.unlocked.length > 0 ? curClearance.unlocked.map((u) => `\`${u}\``).join('、') : '无'}`,
+      ];
+      if (vaults.length > 0) {
+        lines.push('', '**已检测到的 `.gate.json` 密级书库**：');
+        for (const v of vaults) {
+          const warn = v.malformed ? ' ⚠️配置解析失败（已默认全锁）' : '';
+          lines.push(
+            `- \`${v.relDir}/\` **${v.name}**（默认模式 \`${v.mode}\` · 最高 \`CL-${v.maxClearance}\` · ${v.fileCount - v.lockedCount}/${v.fileCount} 份已解封）${warn}`,
+          );
+        }
+      } else {
+        lines.push(
+          '',
+          '> 提示：在 `data/references/<子目录>/` 放入 `.gate.json` 即可启用分级硬门禁与单条解封。',
+        );
+      }
+      lines.push(
+        '',
+        '常用命令：`/rp clearance 3` · `/rp clearance mode deny|ask|auto` · `/rp unlock C5-13` · `/rp lock all`',
+      );
+      return { handled: true, userMarkdown: lines.join('\n') };
+    }
+
+    const modeMatch = /^(?:mode|模式)\s+(\S+)$/i.exec(rest);
+    if (modeMatch) {
+      const rawMode = modeMatch[1].toLowerCase();
+      if (rawMode === 'ask' || rawMode === 'deny') {
+        const next: BranchClearanceState = { ...curClearance, mode: rawMode };
+        saveClearanceToBranch(next);
+        return {
+          handled: true,
+          userMarkdown:
+            rawMode === 'deny'
+              ? '🔒 已将当前分支密级门禁切换为 **`deny`（严格硬锁）**：未解封档案将直接拒绝，须由玩家发 `/rp unlock` 或 `/rp clearance` 授权。'
+              : '🛡️ 已将当前分支密级门禁切换为 **`ask`（弹窗审批）**：导演申请查阅未解封档案时将触发确认弹窗，允许后自动记入本分支解封。',
+        };
+      }
+      if (rawMode === 'auto' || rawMode === 'default' || rawMode === 'clear') {
+        const next: BranchClearanceState = {
+          level: curClearance.level,
+          unlocked: [...curClearance.unlocked],
+        };
+        saveClearanceToBranch(next);
+        return {
+          handled: true,
+          userMarkdown: '✅ 已恢复为跟随各目录 `.gate.json` 的默认拦截模式。',
+        };
+      }
+      return {
+        handled: true,
+        userMarkdown: '支持模式：`ask`（弹窗审批）、`deny`（严格硬锁）、`auto`（跟随 `.gate.json` 默认）。',
+      };
+    }
+
+    if (/^(reset|clear|0|cl0)$/i.test(rest)) {
+      const next: BranchClearanceState = {
+        level: 0,
+        unlocked: [],
+        ...(curClearance.mode ? { mode: curClearance.mode } : {}),
+      };
+      saveClearanceToBranch(next);
+      return {
+        handled: true,
+        userMarkdown: '🔒 已将当前分支密级重置为 **CL-0** 并清空全部单条解封。',
+      };
+    }
+
+    const lvMatch = /^(?:cl[-_]?|level[-_:]?)?(\d+)$/i.exec(rest);
+    if (lvMatch) {
+      const lv = Math.max(0, Math.floor(Number(lvMatch[1])));
+      const next: BranchClearanceState = { ...curClearance, level: lv };
+      saveClearanceToBranch(next);
+      return {
+        handled: true,
+        userMarkdown: `🔓 已将当前分支（${branch.label}）密级设为 **CL-${lv}**（≤ CL-${lv} 档案已可查阅，回退/分叉时自动随楼层快照还原）。`,
+      };
+    }
+
+    return {
+      handled: true,
+      userMarkdown:
+        '用法：`/rp clearance`（查看）· `/rp clearance <N>`（设密级）· `/rp clearance mode ask|deny|auto` · `/rp unlock <档案ID>` · `/rp lock <档案ID|all>`',
     };
   }
 

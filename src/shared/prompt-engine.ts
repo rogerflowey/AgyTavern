@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type {
   CampaignBranch,
   CampaignMeta,
@@ -15,6 +16,10 @@ import type {
   WorldbookData,
 } from './types.js';
 import {
+  panelMarkdownFilename,
+  type DirectorWorkspacePaths,
+} from './branch-workspace.js';
+import {
   buildWorldbookToc,
   collectAllLoreEntriesAnnotated,
   estimateTextTokens,
@@ -31,7 +36,15 @@ import {
   readDirectorNotesFromVars,
   readPersistedPanelsFromVars,
 } from './panel-ledger.js';
+import {
+  formatLiveHudForRehydration,
+  readLiveHudFromVars,
+} from './hud-state.js';
 import type { ReferenceFileInfo } from './reference-reader.js';
+import {
+  discoverReferenceGateVaults,
+  readBranchClearanceFromVars,
+} from './reference-gate.js';
 
 export const SIX_DIM_ARCHIVE_TEMPLATE = [
   '【世界观基线、OOC 协商共识与 Taste 约束】（长期常驻，只做冲突覆写与增量合并，严禁抽象稀释）',
@@ -263,6 +276,13 @@ function formatTailTurnStatusAndTags(t: HandoffTailTurn): string[] {
         .join(' | ')}`,
     );
   }
+  if (t.hud && Object.keys(t.hud).length > 0) {
+    lines.push(
+      `- **实时状态 (HUD)**：${Object.entries(t.hud)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(' | ')}`,
+    );
+  }
   return lines;
 }
 
@@ -397,7 +417,6 @@ export function formatTieredHandoffTail(params: {
 }
 
 export function buildSessionStartSections(params: {
-  host?: 'agy' | 'codex';
   campaign: CampaignMeta;
   card: CharacterCardData | null;
   preset: PresetProfile | null;
@@ -410,6 +429,7 @@ export function buildSessionStartSections(params: {
   outputMode?: OutputMode;
   branch?: CampaignBranch | null;
   includeOpeningGreeting?: boolean;
+  workspacePaths?: DirectorWorkspacePaths;
 }): {
   sections: string[];
   constantKeys: string[];
@@ -428,6 +448,7 @@ export function buildSessionStartSections(params: {
     referenceFiles,
     branch,
     includeOpeningGreeting = true,
+    workspacePaths,
   } = params;
   const effectiveArc = branch?.arcNumber ?? campaign.arcNumber;
   const effectiveCompactions = branch?.compactionCount ?? campaign.compactionCount;
@@ -480,17 +501,49 @@ export function buildSessionStartSections(params: {
     [
       '【当前输出通道：主对话框逐字流式（最高优先级，覆盖旧酒馆 XML/JSON 标签要求）】',
       '- 正文模式下，请直接在主聊天框逐字流式输出**纯净自然排版**的主剧情正文，**严禁输出 `<game>`、`</game>`、`<options>`、`<comment>` 等旧酒馆 XML 外壳标签**，也不要把正文隐藏到工具参数里。',
-      ...(params.host === 'codex' ? [
-        '- 在同一条可见消息中写完正文，随即调用一次 `rp_commit_turn` 提交选项、摘要、标签和面板等元数据。不要重复传入正文或玩家输入。持久面板首次提交 key 和 persist，之后只提交 panelPatches；若对后续走向节奏或未挑明的暗线有私密打算，可随手记入 `directorNotes`（对玩家不可见，无变化省略）。',
-        '- 归档成功即结束本轮，无需额外回复。归档失败时如实告知玩家。',
-      ] : [
-        '- 正文写完后，**必须在同一次响应内立即附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（按当前预设契约按需填写 `options`、`comment`、`status`、`tags`、`panels`/`panelPatches` 等，**无需重复传入 `game`**；长期账本/人物面板首轮带 `key` + `persist: true` 传一次完整内容，后续无变化直接省略自动继承，局部变动仅用 `panelPatches` 增量更新；若对后续节奏走向或场外暗线有新打算，可随手记入对玩家隐藏的 `directorNotes` 私密便签，无变化直接省略；**严禁先输出“本轮正文已完成，以下提交元数据”等预告语后停下不调工具**），以在正文下方渲染选项与状态底栏。',
-        '- 工具返回后，**仅输出单个 `✦` 结束本轮**（不要再输出任何文字、总结或道歉）。',
-      ]),
+      workspacePaths
+        ? `- **状态动静分层**：高频数值/资源/态势（如 HP、AC、浊度、弹夹、先攻等）直接在 \`rp_commit_turn.hud\` 提交增量（未传键自动继承、传 \`null\` 删除），作为面板的引用变量（不另渲染多余 UI 条）；低频结构化面板与幕后手记以原生 Markdown 文件存于 \`${workspacePaths.stateDir}\`（\`${workspacePaths.panelsDir}/<key>.md\` 与 \`${workspacePaths.directorNotesFile}\`），面板内用 \`{{hud.<key>}}\` 或 \`{{hud.<key>|默认值}}\` 引用实时数值，常规数值变动完全无需 \`edit_file\`；确需改文件时，可在写完正文后与 \`rp_commit_turn\` **同轮并行发出**（系统会自动协调写入屏障与提交后同步，随本楼拍快照并支持 Fork/Revert 自动回滚）。`
+        : '- **状态动静分层**：高频数值/资源/态势在 `rp_commit_turn.hud` 提交增量（未传自动继承、传 `null` 删除）；低频结构化面板与幕后手记以原生 Markdown 文件存于分支 `state/` 目录（面板内支持 `{{hud.<key>}}` 实时联动渲染），有结构变动时直接 `edit_file`/`write_file` 并可与 `rp_commit_turn` 同轮并行发出。',
+      '- 正文写完后，**必须在同一次响应内立即附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）提交本轮瞬时元数据与高频 `hud` 增量（按当前预设契约填写 `options`、`comment`、`location`/`timeOfDay`/`mood`/`outfit`/`summary`、`tags`、`hud` 及可选一次性 `panels`，**无需重复传入 `game`**；**严禁先输出“本轮正文已完成，以下提交元数据”等预告语后停下不调工具**），以在正文下方渲染选项、面板与状态底栏。',
+      '- 工具返回后，**仅输出单个 `✦` 结束本轮**（不要再输出任何文字、总结或道歉）。',
       '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
     ].join('\n'),
   );
   sections.push('## 输出与模式契约\n' + contracts.join('\n\n'));
+
+  if (workspacePaths) {
+    const wsLines: string[] = [
+      '## 工作区路径与 Agent-Native 文件通道（原生 `read_file` / `edit_file` / `write_file`）',
+      '- **参考书库（只读）**：`' + workspacePaths.refsDir + '`（直接 `read_file` 对应路径无截断精读，无需走 MCP 翻页）',
+      ...(workspacePaths.loreDirs.length > 0
+        ? [
+            '- **当前剧目挂载词条目录（只读）**：' +
+              workspacePaths.loreDirs.map((d) => `${d.label} \`${d.dir}\``).join('；'),
+          ]
+        : []),
+      `- **当前分支只读历史投影**：索引 \`${workspacePaths.historyIndexFile}\` · 单楼原文 \`${workspacePaths.historyFloorsDir}/001.md\` · OOC 记录 \`${workspacePaths.historyOocFile}\`（已过滤废线与旧版，跨多楼模糊关键词检索时可用 \`rp_recall_floors\` 定位后再 \`read_file\`）`,
+      `- **当前分支唯一可写状态工作区**：\`${workspacePaths.stateDir}\``,
+      `  - 私密幕后手记（玩家绝不可见）：\`${workspacePaths.directorNotesFile}\``,
+      `  - 持久化状态面板目录：\`${workspacePaths.panelsDir}/<key>.md\`（低频结构变化时用 \`write_file\` / \`edit_file\` 更新，可与 \`rp_commit_turn\` 同轮并行调用；高频数值直接放 \`rp_commit_turn.hud\`，面板内写 \`{{hud.<key>}}\` 或 \`{{hud.<key>|默认值}}\` 实时联动渲染）`,
+      `  - 其他私密演草（可选）：\`${workspacePaths.stateDir}/notes/*.md\`（同享楼层快照与 Fork/Revert 回滚）`,
+      ...(() => {
+        const clearance = readBranchClearanceFromVars(campaignVars);
+        const vaults = discoverReferenceGateVaults(workspacePaths.refsDir, clearance);
+        if (vaults.length === 0 && clearance.level === 0 && clearance.unlocked.length === 0) {
+          return [];
+        }
+        const unlockedStr =
+          clearance.unlocked.length > 0
+            ? ` · 单条已解封：${clearance.unlocked.map((u) => `\`${u}\``).join('、')}`
+            : '';
+        return [
+          `- **密级门禁状态**：当前分支 \`CL-${clearance.level}\`${unlockedStr}（受 \`.gate.json\` 保护的未解封档案会被门禁拦截或弹窗确认，严禁提前偷看或编造；玩家可随时用 \`/rp clearance\` / \`/rp unlock\` 调整）`,
+        ];
+      })(),
+      '- _安全边界：仅限修改当前分支 `state/` 下的文本文件；角色卡、世界书、参考书库与历史投影均为只读。_',
+    ];
+    sections.push(wsLines.join('\n'));
+  }
 
   if (preset?.compactionTemplate?.trim()) {
     sections.push(
@@ -553,6 +606,7 @@ export function buildSessionStartSections(params: {
   if (shouldInjectToc) {
     const toc = buildWorldbookToc(allLore, {
       excludeSourceGroups: excludeGroupsForToc,
+      ...(workspacePaths ? { filePathByKey: workspacePaths.loreFilePaths } : {}),
     });
     if (toc.text) {
       sections.push(sub(toc.text));
@@ -560,17 +614,23 @@ export function buildSessionStartSections(params: {
   }
 
   if (referenceFiles && referenceFiles.length > 0) {
-    const refLines = referenceFiles.slice(0, 20).map((f) => {
+    const refLines = referenceFiles.slice(0, 24).map((f) => {
       const kb = Math.max(0.1, f.sizeBytes / 1024).toFixed(1);
+      if (workspacePaths) {
+        const absRef = path.join(workspacePaths.refsDir, f.relPath);
+        return `- \`${absRef}\` [${kb} KB]`;
+      }
       return `- \`${f.relPath}\` [${kb} KB]`;
     });
-    if (referenceFiles.length > 20) {
+    if (referenceFiles.length > 24) {
       refLines.push(
-        `- _…其余 ${referenceFiles.length - 20} 份参考文件可调用 \`rp_read_reference({ action: "list" })\` 查看。_`,
+        workspacePaths
+          ? `- _…其余 ${referenceFiles.length - 24} 份公开参考文件位于 \`${workspacePaths.refsDir}\`。_`
+          : `- _…其余 ${referenceFiles.length - 24} 份公开参考文件位于参考资料目录。_`,
       );
     }
     sections.push(
-      '## 外部参考资料目录（可按需静默调用 `rp_read_reference` 浏览大纲或检索章节）\n' +
+      '## 外部参考资料目录（可直接 `read_file` 按行范围无截断翻阅）\n' +
         refLines.join('\n'),
     );
   }
@@ -598,9 +658,26 @@ export function buildSessionStartSections(params: {
     );
   }
 
+  const liveHud = readLiveHudFromVars(campaignVars);
+  if (Object.keys(liveHud).length > 0) {
+    const renderedHud = formatLiveHudForRehydration(liveHud);
+    if (renderedHud) {
+      sections.push(renderedHud);
+    }
+  }
+
   const persistedPanels = readPersistedPanelsFromVars(campaignVars);
   if (persistedPanels.length > 0) {
-    const renderedPersisted = formatPersistedPanelsForRehydration(persistedPanels);
+    const renderedPersisted = formatPersistedPanelsForRehydration(
+      persistedPanels,
+      18000,
+      workspacePaths
+        ? {
+            panelsDir: workspacePaths.panelsDir,
+            panelFilePath: (k) => path.join(workspacePaths.panelsDir, panelMarkdownFilename(k)),
+          }
+        : undefined,
+    );
     if (renderedPersisted) {
       sections.push(renderedPersisted);
     }
@@ -608,7 +685,10 @@ export function buildSessionStartSections(params: {
 
   const directorNotes = readDirectorNotesFromVars(campaignVars);
   if (directorNotes) {
-    const renderedDirectorNotes = formatDirectorNotesForRehydration(sub(directorNotes));
+    const renderedDirectorNotes = formatDirectorNotesForRehydration(
+      sub(directorNotes),
+      workspacePaths ? { directorNotesFile: workspacePaths.directorNotesFile } : undefined,
+    );
     if (renderedDirectorNotes) {
       sections.push(renderedDirectorNotes);
     }
@@ -727,7 +807,6 @@ export function buildSessionStartBundle(params: {
  * Appending at the end keeps the entire prior conversation prefix cache intact.
  */
 export function buildPreInvocationTail(params: {
-  host?: 'agy' | 'codex';
   campaign: CampaignMeta;
   card: CharacterCardData | null;
   preset: PresetProfile | null;
@@ -750,6 +829,8 @@ export function buildPreInvocationTail(params: {
   suggestAmendHint?: boolean;
   /** When true (CG mode is 'suggest' or 'auto' with cooldown clear), allow optional freeform cgCue on rp_commit_turn */
   cgEligibleForCue?: boolean;
+  /** Optional map from canonical lore key to exact `.md` file path for direct `read_file` */
+  loreFilePaths?: Map<string, string>;
 }): {
   text: string;
   newlyTriggeredKeys: string[];
@@ -775,6 +856,7 @@ export function buildPreInvocationTail(params: {
     branchId,
     suggestAmendHint = false,
     cgEligibleForCue = false,
+    loreFilePaths,
   } = params;
 
   const vars = {
@@ -825,14 +907,22 @@ export function buildPreInvocationTail(params: {
 
   if (deferredItems.length > 0) {
     const shownDeferred = deferredItems.slice(0, 8);
+    const hasPaths = Boolean(loreFilePaths && loreFilePaths.size > 0);
     const deferredLines = shownDeferred.map((d) => {
       const estK = (d.estimatedTokens / 1000).toFixed(1);
       const kw = d.matchedKeys.length > 0 ? ` · 命中：${d.matchedKeys.slice(0, 3).join('/')}` : '';
-      return `- \`${d.key}\` **${d.comment}**（约 ${estK}k tok${kw}）`;
+      const fp = hasPaths ? loreFilePaths?.get(d.key) : undefined;
+      return fp
+        ? `- **${d.comment}**（约 ${estK}k tok${kw}） → \`${fp}\``
+        : `- \`${d.key}\` **${d.comment}**（约 ${estK}k tok${kw}）`;
     });
-    const heading = isPointerMode
-      ? '[本轮相关世界书线索（未展开 · 鼓励按需查阅）] 如正文涉及以下设定的具体专名、机制或细节，建议落笔前静默调 `rp_search_lore({ mode: "entry", entryKeys: [...] })` 批量读取（无需勉强每轮都查）：'
-      : '[以下相关世界书因 Token 预算暂未展开；如本轮需要细节，建议落笔前调 `rp_search_lore({ mode: "entry", entryKeys: [...] })` 查阅]';
+    const heading = hasPaths
+      ? isPointerMode
+        ? '[本轮相关世界书线索（未展开 · 鼓励按需查阅）] 如正文涉及以下设定的具体专名、机制或细节，建议落笔前静默并行 `read_file` 对应路径精读（无需勉强每轮都查）：'
+        : '[以下相关世界书因 Token 预算暂未展开；如本轮需要细节，建议落笔前直接 `read_file` 对应路径查阅]'
+      : isPointerMode
+        ? '[本轮相关世界书线索（未展开 · 鼓励按需查阅）] 如正文涉及以下设定的具体专名、机制或细节，建议落笔前静默调 `rp_search_lore({ mode: "entry", entryKeys: [...] })` 批量读取（无需勉强每轮都查）：'
+        : '[以下相关世界书因 Token 预算暂未展开；如本轮需要细节，建议落笔前调 `rp_search_lore({ mode: "entry", entryKeys: [...] })` 查阅]';
     parts.push(`${heading}\n${deferredLines.join('\n')}`);
   }
 
@@ -860,9 +950,7 @@ export function buildPreInvocationTail(params: {
       ? `（传 \`campaignId: "${campaign.id}", branchId: "${branchId}"\`，勿传 \`game\`）`
       : `（传 \`campaignId: "${campaign.id}"\`，勿传 \`game\`）`;
     ruleLines.push(
-      params.host === 'codex'
-        ? '直接在主聊天中写正文，写完同轮调用一次 `rp_commit_turn`，只交元数据。成功后结束本轮。'
-        : `[本轮锚点 · 正文流式模式（必守）] 先在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 标签，正文末尾**勿写 \`✦\`**），随后**必须在同一次回复内直接调用** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交本轮元数据${routeHint}。`,
+      `[本轮锚点 · 正文流式模式（必守）] 先在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 标签，正文末尾**勿写 \`✦\`**），随后**必须在同一次回复内直接调用** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交本轮元数据${routeHint}。`,
     );
     if (suggestAmendHint) {
       ruleLines.push(
@@ -985,7 +1073,7 @@ export function buildNativeCompactionPreGuide(params: {
     '### 压缩策略与省字原则',
     `1. **定位为「高密度态势简报 + 精确检索路标」**：压缩完成后，AgyTavern 会在下一轮自动原样重注完整的角色卡、预设写作/输出规范、常驻世界书、世界书目录、持久化状态面板与最近 ${keepTail} 轮分级衔接（含最新 ${fullTail} 轮完整原文）。因此请把摘要预算集中在**最新未归档楼层的动态剧情因果、角色表里动机与信息差边界、道具契约变更、当前场景断点，以及本段实际涉及的设定条目路标**。`,
     '2. **严禁抽象稀释**：把系统要求的摘要栏目直接用来承接下方 RP 导演档案内容（例如：世界观增量/OOC 共识/Taste 雷点写入 Commitments & Constraints；精确 `[#楼层]` 事件年表与道具契约写入 Progress；角色表里动机、信息差边界与「本段涉及/用到的设定条目索引」写入 Key Findings & Decisions；当前场景断点、穿戴/身体与生效机制快照写入 Active Context；未决伏笔与下一步衔接点写入 Next Steps）。',
-    '3. **保留精确检索路标**：关键事件附带 `[#楼层号]`，关键非常驻设定/资料附带 `entryKey`（或参考文件路径）与 1 句话准确锚点，方便压缩后随时按需调 `rp_recall_floors` / `rp_search_lore` / `rp_read_reference` 精确查回，无需硬背长文。',
+    '3. **保留精确检索路标**：关键事件附带 `[#楼层号]`，关键非常驻设定/资料附带 `entryKey`（或参考文件路径）与 1 句话准确锚点，方便压缩后随时按需直接 `read_file` 或调 `rp_recall_floors` / `rp_search_lore` 精确查回，无需硬背长文。',
     '',
     '### 必保内容清单（RP 压缩模板）',
     templateBody,
@@ -1193,7 +1281,6 @@ function compactSectionsToByteBudget(sections: string[], maxTotalBytes: number):
  * and budget-tiered recent tail turns so RP style, persona, and hard facts never degrade.
  */
 export function buildPostCheckpointRehydrationSections(params: {
-  host?: 'agy' | 'codex';
   campaign: CampaignMeta;
   card: CharacterCardData | null;
   preset: PresetProfile | null;
@@ -1211,6 +1298,7 @@ export function buildPostCheckpointRehydrationSections(params: {
   excludeTailFloors?: Set<number>;
   /** Optional strict UTF-8 byte budget for progressive retry fallback if host drops oversized hook payloads */
   maxTotalBytes?: number;
+  workspacePaths?: DirectorWorkspacePaths;
 }): {
   sections: string[];
   constantKeys: string[];
@@ -1240,6 +1328,7 @@ export function buildPostCheckpointRehydrationSections(params: {
       comment: t.comment || undefined,
       ...(t.status ? { status: t.status } : {}),
       ...(t.tags && Object.keys(t.tags).length > 0 ? { tags: t.tags } : {}),
+      ...(t.hud && Object.keys(t.hud).length > 0 ? { hud: t.hud } : {}),
     });
   }
   const mergedTail =
@@ -1267,9 +1356,13 @@ export function buildPostCheckpointRehydrationSections(params: {
         : `最近 ${includedCount} 轮正文语感`;
     return [
       CHECKPOINT_REHYDRATION_MARKER,
-      params.host === 'codex'
-        ? '以下为当前分支的完整设定与最近原文。结合先前共识和最新玩家要求衔接，保留 OOC 与剧场的区别。'
-        : `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。以下为一次性原样重注的完整静态设定（角色卡、预设规范、常驻世界书、持久化状态面板与导演幕后手记）与${tailSummaryText}，请与上方 \`<CONTEXT_SUMMARY>\` 中的态势简报及已涉及设定条目索引无缝衔接。更早楼层原句、未展开世界书词条或已折叠面板均完整保存在磁盘，不确定细节时鼓励落笔前静默调 \`rp_search_lore\` / \`rp_recall_floors\` / \`rp_read_reference\` 查证。${
+      params.workspacePaths
+        ? `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。以下为一次性原样重注的完整静态设定（角色卡、预设规范、常驻世界书、工作区文件路径、持久化状态面板与导演幕后手记）与${tailSummaryText}，请与上方 \`<CONTEXT_SUMMARY>\` 中的态势简报及已涉及设定条目索引无缝衔接。更早楼层原句（\`${params.workspacePaths.historyIndexFile}\` 与 \`floors/NNN.md\`）、未展开世界书词条、参考书库与已折叠面板均完整保存在磁盘，不确定细节时鼓励落笔前直接 \`read_file\` 精读（跨文件模糊检索可调 \`rp_search_lore\` / \`rp_recall_floors\`）。${
+            wasTrimmed
+              ? '（注：为适配宿主 Hook 单次体积上限，本次重注已自动精简较早尾部原文或超长静态段落。）'
+              : ''
+          }`
+        : `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。以下为一次性原样重注的完整静态设定（角色卡、预设规范、常驻世界书、持久化状态面板与导演幕后手记）与${tailSummaryText}，请与上方 \`<CONTEXT_SUMMARY>\` 中的态势简报及已涉及设定条目索引无缝衔接。更早楼层原句、未展开世界书词条、参考书库或已折叠面板均完整保存在磁盘，不确定细节时鼓励落笔前直接 \`read_file\` 或调 \`rp_search_lore\` / \`rp_recall_floors\` 查证。${
             wasTrimmed
               ? '（注：为适配宿主 Hook 单次体积上限，本次重注已自动精简较早尾部原文或超长静态段落。）'
               : ''
@@ -1279,7 +1372,6 @@ export function buildPostCheckpointRehydrationSections(params: {
 
   if (maxTotalBytes !== undefined && mergedTail.length > 0) {
     const staticOnly = buildSessionStartSections({
-      host: params.host,
       campaign: params.campaign,
       card: params.card,
       preset: params.preset,
@@ -1292,6 +1384,7 @@ export function buildPostCheckpointRehydrationSections(params: {
       outputMode: params.outputMode,
       branch: params.branch,
       includeOpeningGreeting: false,
+      workspacePaths: params.workspacePaths,
     });
     const probeBanner = makeBanner(mergedTail.length, mergedTail.length, 0, true);
     const staticBytes = Buffer.byteLength(
@@ -1328,7 +1421,6 @@ export function buildPostCheckpointRehydrationSections(params: {
   // Do NOT re-inject stale legacy archive.md here: the freshly generated native
   // <CONTEXT_SUMMARY> + deterministic Episode Chronicle + OOC Canon supersede legacy archive.md.
   const built = buildSessionStartSections({
-    host: params.host,
     campaign: params.campaign,
     card: params.card,
     preset: params.preset,
@@ -1341,6 +1433,7 @@ export function buildPostCheckpointRehydrationSections(params: {
     outputMode: params.outputMode,
     branch: params.branch,
     includeOpeningGreeting: !hasAnyPriorTurns,
+    workspacePaths: params.workspacePaths,
   });
 
   const includedCount = built.tailStats?.includedCount ?? effectiveTail.length;
@@ -1382,7 +1475,6 @@ const DEFAULT_IMPORTER_PERSONA_LINE_RE =
  * and adds crisp editor workflow rules.
  */
 export function buildEditorPresetBundle(params: {
-  host?: 'agy' | 'codex';
   preset: PresetProfile | null;
   tasteAnchors?: string;
   campaignName?: string;
@@ -1425,9 +1517,7 @@ export function buildEditorPresetBundle(params: {
     [
       '## 工坊模式前置说明（rp-studio-editor）',
       '以下是当前工作区激活的创作预设（原样完整载入）。你当前担任 **AgyTavern 资产工坊（`rp-studio-editor`）** 的执笔与维护助手：',
-      params.host === 'codex'
-        ? '- 使用当前项目可用的文件工具与 Git 维护资产，保留模板占位符和 JSON、CSS、脚本、元数据的准确语法。'
-        : '- 照常调用 `read_file` / `edit_file` / `write_file` / `run_command` 与 `git` 维护资产；写入磁盘的 JSON、CSS、脚本、命令与 `---json` 元数据必须保持严格准确的语法与技术事实。',
+      '- 照常调用 `read_file` / `edit_file` / `write_file` / `run_command` 与 `git` 维护资产；写入磁盘的 JSON、CSS、脚本、命令与 `---json` 元数据必须保持严格准确的语法与技术事实。',
       '- **严禁调用 `rp_commit_turn`**，也不要在角色卡文本、世界书条目或小说精修正文中额外附带剧场回合的 `<options>`、`<comment>`、`<summary>` 等回合交互外壳（除非用户明确要求编写示例）。',
     ].join('\n'),
   );

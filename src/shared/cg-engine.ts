@@ -548,7 +548,6 @@ export function buildArtStudioTaskPrompt(params: {
   styleNote?: string;
   visualNotes?: string;
   referenceImages?: Array<{ label: string; path: string }>;
-  hostKind: 'agy' | 'codex';
   isFirstMessage?: boolean;
 }): string {
   const aspect = normalizeAspectRatio(params.aspectRatio);
@@ -595,15 +594,9 @@ export function buildArtStudioTaskPrompt(params: {
   lines.push(
     `1. 若不确定本楼上下文或角色外貌/当前服饰，先调用 \`rp_recall_floors(campaignId: ${JSON.stringify(params.campaign.id)}, branchId: ${JSON.stringify(params.branchId)}, fromFloor: ${Math.max(1, params.floor - 3)}, toFloor: ${params.floor})\` 核对（必要时可再往前查人设初登场楼层）。`,
   );
-  if (params.hostKind === 'agy') {
-    lines.push(
-      `2. 自由撰写高质量画面描述，调用内置 \`image-generator\` 子代理（Nano Banana）生成 ${aspect} 场景 CG（如上方提供了参考图路径，请在简报中附上该绝对路径以保持人物/画风一致）。`,
-    );
-  } else {
-    lines.push(
-      `2. 自由撰写高质量画面描述，调用 Codex 原生 \`image_generation\`（GPT Image 2）生成 ${aspect} 场景 CG（如上方提供了参考图路径，可先 \`view_image\` 观察再保持一致）。`,
-    );
-  }
+  lines.push(
+    `2. 自由撰写高质量画面描述，调用内置 \`image-generator\` 子代理（Nano Banana）生成 ${aspect} 场景 CG（如上方提供了参考图路径，请在简报中附上该绝对路径以保持人物/画风一致）。`,
+  );
   lines.push(
     `3. 拿到生成的本地图片路径后，**务必调用** \`rp_cg_studio({ action: "attach", campaignId: ${JSON.stringify(params.campaign.id)}, branchId: ${JSON.stringify(params.branchId)}, floor: ${params.floor}, imagePath: "<生成的图片绝对路径>", caption: "<简短中文图题>", prompt: "<本次使用的生图提示词>", aspectRatio: ${JSON.stringify(aspect)}, provider: "host-native" })\` 将 CG 挂载到阅读器对应楼层。`,
     `4. 若图片因敏感过滤被宿主引擎拒绝且用户配置了外部接口，可改用 \`rp_cg_studio({ action: "generate", campaignId: ${JSON.stringify(params.campaign.id)}, branchId: ${JSON.stringify(params.branchId)}, floor: ${params.floor}, prompt: "<完整英文/中文画面词>", aspectRatio: ${JSON.stringify(aspect)} })\`；完成后简短汇报即可，等待玩家决定是否精修或讨论人设。`,

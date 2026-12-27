@@ -23,17 +23,10 @@ declare global {
   }
 }
 
-export interface CodexSendTarget {
-  campaignId: string;
-  branchId: string;
-  head: string;
-}
-
 export interface HostTransportCapabilities {
   mode: 'agy-sidecar' | 'mcp-app';
   canSendMessage: boolean;
   hasNativeMessageCap: boolean;
-  wantsCodexTarget: boolean;
   canSwitchConversation: boolean;
   canOpenFile: boolean;
   canSetTabTitle: boolean;
@@ -48,7 +41,7 @@ export interface HostTransport {
     payload?: Record<string, unknown>,
     opts?: { backgroundPoll?: boolean },
   ): Promise<McpToolResult>;
-  sendMessage(text: string, opts?: { codexTarget?: CodexSendTarget }): Promise<void>;
+  sendMessage(text: string): Promise<void>;
   openConversation(conversationId: string): boolean;
   openFile(fileUri: string): boolean;
   setTabTitle(title: string | null): void;
@@ -204,7 +197,6 @@ class SidecarTransport implements HostTransport {
       mode: 'agy-sidecar',
       canSendMessage: false,
       hasNativeMessageCap: false,
-      wantsCodexTarget: false,
       canSwitchConversation: typeof ui?.toggleConversation === 'function',
       canOpenFile: typeof ui?.toggleAuxPane === 'function',
       canSetTabTitle: typeof ui?.setTabTitle === 'function',
@@ -320,7 +312,6 @@ class McpAppTransport implements HostTransport {
       mode: 'mcp-app',
       canSendMessage: hasNativeMsg || hasOpenAiFollowUp,
       hasNativeMessageCap: hasNativeMsg,
-      wantsCodexTarget: Boolean(caps?.codexTarget),
       canSwitchConversation: false,
       canOpenFile: false,
       canSetTabTitle: false,
@@ -338,12 +329,11 @@ class McpAppTransport implements HostTransport {
     })) as McpToolResult;
   }
 
-  async sendMessage(text: string, opts?: { codexTarget?: CodexSendTarget }): Promise<void> {
+  async sendMessage(text: string): Promise<void> {
     if (this.hasNativeMessageCap) {
       await this.app.sendMessage({
         role: 'user',
         content: [{ type: 'text', text }],
-        ...(opts?.codexTarget ? { codexTarget: opts.codexTarget } : {}),
       });
       return;
     }

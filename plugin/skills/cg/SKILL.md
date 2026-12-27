@@ -1,6 +1,6 @@
 ---
 name: cg
-description: "AgyTavern 美术室：绘制场景 CG、维护角色视觉备忘并归档。支持 Antigravity 内置 Nano Banana、Codex 内置 GPT Image 2 与外部绘图接口。"
+description: "AgyTavern 美术室：绘制场景 CG、维护角色视觉备忘并归档。支持 Antigravity 内置 Nano Banana 与外部绘图接口。"
 ---
 
 # AgyTavern 美术室技能 (`/cg`)
@@ -12,8 +12,7 @@ description: "AgyTavern 美术室：绘制场景 CG、维护角色视觉备忘�
    - 如需核对角色最初登场或近期楼层定下的外貌与当前服饰，调用 `rp_recall_floors` 或 `rp_search_lore`。
 2. **自由创作画面 Prompt 并生图**：
    - 结合场景情绪、光影、镜头景别与人物外貌自由编写生图描述（不强制绑定角色卡立绘，除非用户明确勾选参考图）。
-   - **Antigravity 环境**：调用内置 `image-generator` 子代理（Nano Banana）生成图片并获取本地路径。
-   - **Codex 环境**：调用原生 `image_generation` 工具（GPT Image 2）生成图片并获取 `savedPath`。
+   - **Antigravity 原生**：调用内置 `image-generator` 子代理（Nano Banana）生成图片并获取本地路径。
    - **敏感场景或外部接口**：若宿主引擎拒画或用户指定外部接口，直接调用 `rp_cg_studio({ action: "generate", campaignId, branchId, floor, prompt, caption, aspectRatio, provider })`。
 3. **挂载 CG 与沉淀人设共识**：
    - 拿到宿主生成的本地图片路径后，务必调用 `rp_cg_studio({ action: "attach", campaignId, branchId, floor, imagePath, caption, prompt, aspectRatio, provider: "host-native" })` 归档并同步到右侧阅读器。

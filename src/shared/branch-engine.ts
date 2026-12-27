@@ -11,12 +11,17 @@ import type {
 import type { TavernStore } from './storage.js';
 import { foldAmendedTurns } from './amend.js';
 import {
+  extractOocExcerptsFromTranscript,
   projectArcTurnsForTimeline,
   readTranscriptTelemetry,
   resolveTranscriptPath,
   sanitizeHostUserMessage,
   type LiveTranscriptTelemetry,
 } from './telemetry.js';
+import {
+  syncBranchHistoryProjection,
+  writeBranchStateWorkspaceFromVars,
+} from './branch-workspace.js';
 
 export interface TranscriptHeaderMeta {
   campaignName: string;
@@ -262,6 +267,11 @@ function registerForkBranchFromTranscript(params: {
     ? { ...(forkHead.varsSnapshot ?? {}) }
     : { ...(parentBranch.initialVars ?? store.getCampaignVars(campaign.id, parentBranch.id)) };
   store.seedForkBranchState(campaign.id, parentBranch.id, forkBranch.id, seedVars);
+  try {
+    writeBranchStateWorkspaceFromVars(store, campaign.id, forkBranch.id, seedVars);
+  } catch {
+    // non-fatal workspace sync
+  }
   if (survivingTurns.length === 0) {
     store.saveBranch(campaign.id, { ...forkBranch, initialVars: seedVars });
   }
@@ -473,11 +483,6 @@ function resolveSegmentTurnsForBranch(
 ): StoryTurn[] {
   const stored = store.readArcTurns(campaign.id, branch.arcNumber);
 
-  if (branch.codexTimeline && branch.conversationId?.startsWith('codex:')) {
-    const byId = new Map(stored.map(t => [t.id, t]));
-    const live = branch.codexTimeline.map(id => byId.get(id)).filter(t => t !== undefined);
-    return foldAmendedTurns(sliceTurnsUpToId(live, cutoffTurnId));
-  }
   // Best source of truth: this branch's live transcript.jsonl (handles Revert & Fork prefix natively!)
   if (branch.conversationId) {
     const tel = readTranscriptTelemetry(branch.transcriptPath, branch.conversationId);
@@ -767,11 +772,8 @@ export function formatBranchTreeJumpMarkdown(params: {
       const title = `${displayLabel}（${floorSpan} · ${b.totalUserTurns} 轮）`;
 
       if (b.conversationId) {
-        const href = b.conversationId.startsWith('codex:')
-          ? `codex://threads/${b.conversationId.slice(6)}`
-          : `conversation://${b.conversationId}`;
         lines.push(
-          `${indent}- [${title}](${href})${curTag}${draftTag}${hint}`,
+          `${indent}- [${title}](conversation://${b.conversationId})${curTag}${draftTag}${hint}`,
         );
       } else {
         lines.push(`${indent}- ${title}${pendingTag}${draftTag}${hint}`);
@@ -977,6 +979,23 @@ export function reconcileBranchVarsOnRevert(params: {
     lastVarsWriteUserTurns: undefined,
     lastVarsWriteAt: undefined,
   });
+
+  // Atomically roll back branch `state/` workspace files & prune reverted floors from `history/`
+  try {
+    writeBranchStateWorkspaceFromVars(store, campaign.id, branch.id, savedVars);
+    const oocExcerpts = branch.conversationId
+      ? extractOocExcerptsFromTranscript(branch.transcriptPath, branch.conversationId, 40)
+      : [];
+    syncBranchHistoryProjection({
+      store,
+      campaign,
+      branch,
+      allAncestryTurns: [...priorArcTurns, ...currentArcTurns],
+      oocExcerpts,
+    });
+  } catch {
+    // non-fatal workspace rollback sync
+  }
 
   return {
     rolledBack: true,

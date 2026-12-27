@@ -3,6 +3,10 @@ import path from 'node:path';
 import type { DataIntegrityIssue, StoryTurn } from './types.js';
 import { sanitizeId, type TavernStore } from './storage.js';
 import { parseFrontmatterMarkdown } from './asset-codec.js';
+import {
+  GATE_MANIFEST_FILENAME,
+  parseGateManifestFile,
+} from './reference-gate.js';
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
@@ -703,6 +707,37 @@ function validatePostRegexArray(
         }
       }
     }
+  }
+
+  // 8. data/references/**/.gate.json clearance manifests
+  const refsDir = path.join(dataDir, 'references');
+  if (fs.existsSync(refsDir)) {
+    const walkRefsForGates = (dir: string, depth: number): void => {
+      if (depth > 3) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        const sub = path.join(dir, entry.name);
+        const gatePath = path.join(sub, GATE_MANIFEST_FILENAME);
+        if (fs.existsSync(gatePath)) {
+          const parsedGate = parseGateManifestFile(gatePath);
+          if (parsedGate.malformed) {
+            issues.push({
+              file: relPosix(dataDir, gatePath),
+              severity: 'error',
+              message: `Invalid reference clearance gate manifest: ${parsedGate.malformed}`,
+            });
+          }
+        }
+        walkRefsForGates(sub, depth + 1);
+      }
+    };
+    walkRefsForGates(refsDir, 0);
   }
 
   return issues;

@@ -210,7 +210,6 @@ describe('Scene CG & Independent Art Studio', () => {
         branchId: branch.id,
         floor: 2,
         brief: '雨夜拱窗特写',
-        hostKind: 'agy',
         isFirstMessage: true,
       });
       expect(promptNoRef).not.toContain('avatar.png');
@@ -220,7 +219,7 @@ describe('Scene CG & Independent Art Studio', () => {
     }
   });
 
-  it('enforces cooldown, drains queued host-native auto-CG exactly once via Sidecar, and supports Codex copy & lazy get_cg_media', async () => {
+  it('enforces cooldown, drains queued host-native auto-CG exactly once via Sidecar, and supports global copy & lazy get_cg_media', async () => {
     const { root, store, camp, branch } = makeFixture();
     try {
       store.saveCampaign({
@@ -262,7 +261,7 @@ describe('Scene CG & Independent Art Studio', () => {
       expect(dispatchedCalls[0].storyConv).toBe('conv-story-1');
       expect(store.getCampaign(camp.id)?.artConversationId).toBe('conv-art-created-1');
 
-      // Attach final PNG and verify Sidecar /api/media + Codex get_cg_media
+      // Attach final PNG and verify Sidecar /api/media + global get_cg_media
       const attached = attachCgToFloor(store, {
         campaignId: camp.id,
         branchId: branch.id,
@@ -275,17 +274,17 @@ describe('Scene CG & Independent Art Studio', () => {
       expect(mediaRes?.mimeType).toBe('image/png');
       expect(mediaRes?.buffer.equals(TINY_PNG)).toBe(true);
 
-      // Codex lazy media fetch & Codex Art Studio copy prompt
-      const codexMedia = await handleUiDispatch(rt, {
+      // Global view lazy media fetch & Art Studio copy prompt fallback
+      const globalMedia = await handleUiDispatch(rt, {
         action: 'get_cg_media',
         payload: { campaignId: camp.id, file: attached.asset.file },
-        sessionCtx: { host: 'codex', threadId: 'codex-thread-1' },
+        sessionCtx: { host: 'global' },
       });
-      expect(String((codexMedia.structuredContent as Record<string, unknown>).dataUrl)).toMatch(
+      expect(String((globalMedia.structuredContent as Record<string, unknown>).dataUrl)).toMatch(
         /^data:image\/png;base64,/,
       );
 
-      const codexGen = await handleUiDispatch(rt, {
+      const globalGen = await handleUiDispatch(rt, {
         action: 'cg_action',
         payload: {
           action: 'generate',
@@ -295,10 +294,10 @@ describe('Scene CG & Independent Art Studio', () => {
           sourceSnippet: '她站在雨打湿的拱窗前',
           provider: 'host-native',
         },
-        sessionCtx: { host: 'codex', threadId: 'codex-thread-1' },
+        sessionCtx: { host: 'global' },
       });
-      const copyPrompt = String((codexGen.structuredContent as Record<string, unknown>).copyPrompt || '');
-      expect(copyPrompt).toContain('image_generation');
+      const copyPrompt = String((globalGen.structuredContent as Record<string, unknown>).copyPrompt || '');
+      expect(copyPrompt).toContain('image-generator');
       expect(copyPrompt).toContain('rp_cg_studio');
     } finally {
       fs.rmSync(root, { recursive: true, force: true });

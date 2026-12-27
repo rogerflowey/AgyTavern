@@ -51,6 +51,8 @@ export interface DiceRollRequest {
   options?: string[];
   /** Hidden KP/DM roll */
   secret?: boolean;
+  /** Silent behind-the-screen roll (implies secret=true and omits the roll from player TurnBar panels) */
+  silent?: boolean;
   /** Optional spoiler-safe label shown to player in turn roll panel when secret=true (pass "" to hide label completely) */
   publicLabel?: string;
   /** Who initiated the roll ('player' | 'director') */
@@ -72,6 +74,7 @@ export interface DiceRollResult {
   matchedOptionIndex?: number;
   naturalD20?: number;
   secret?: boolean;
+  silent?: boolean;
   publicLabel?: string;
   roller: 'player' | 'director';
   timestamp: string;
@@ -501,11 +504,13 @@ export function rollDice(req: DiceRollRequest): DiceRollResult {
     tierLabel = ok ? `✅ 成功 (${total} ${op} ${target})` : `❌ 失败 (${total} vs ${op}${target})`;
   }
 
+  const isSilent = req.silent === true;
+  const isSecret = req.secret === true || isSilent;
   const normalizedExpr = `${expr}${target !== undefined ? `${comparator || '<='}${target}` : ''}`;
   const detail = terms.map((t, i) => formatTermDetail(t, i)).join('');
   const who = roller === 'player' ? '玩家' : '导游';
   const reasonTag = req.reason ? `【${req.reason}】` : '';
-  const summaryLine = `${req.secret ? '🔒[暗骰] ' : ''}${who}${reasonTag} \`${normalizedExpr}\` → ${detail} = **${total}**${
+  const summaryLine = `${isSecret ? '🔒[暗骰] ' : ''}${who}${reasonTag} \`${normalizedExpr}\` → ${detail} = **${total}**${
     tierLabel && tierLabel !== `结果 ${total}` ? ` · ${tierLabel}` : ''
   }`;
 
@@ -523,7 +528,8 @@ export function rollDice(req: DiceRollRequest): DiceRollResult {
     ...(matchedOption ? { matchedOption } : {}),
     ...(matchedOptionIndex !== undefined ? { matchedOptionIndex } : {}),
     ...(naturalD20 !== undefined ? { naturalD20 } : {}),
-    ...(req.secret ? { secret: true } : {}),
+    ...(isSecret ? { secret: true } : {}),
+    ...(isSilent ? { silent: true } : {}),
     ...(req.publicLabel !== undefined ? { publicLabel: req.publicLabel } : {}),
     roller,
     timestamp: new Date().toISOString(),

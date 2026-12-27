@@ -16,11 +16,23 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "mcp_tool|call_mcp_tool|mcp_agy-tavern.*|rp_.*",
+        "matcher": "mcp_tool|call_mcp_tool|mcp_agy-tavern.*|rp_.*|read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|grep_search|find_by_name|list_dir",
         "hooks": [
           {
             "type": "command",
             "command": "node ./dist/hooks/pre-tool-use.js",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hooks/post-tool-use.js",
             "timeout": 5
           }
         ]

@@ -2,14 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  acquireCodexLock,
-  bindDirector,
-  boundBranch,
-  readSession,
-  saveSession,
-} from '../shared/codex-session.js';
-import { syncForkIfNeeded } from '../shared/codex-timeline.js';
 import { TavernStore } from '../shared/storage.js';
 import { scanStCatalog } from '../shared/st-importer.js';
 import { collectAllLoreEntriesAnnotated } from '../shared/lore-engine.js';
@@ -80,7 +72,6 @@ export interface AppEngineRuntime {
   >;
   readonly cachedAvatarsByCard: Map<string, { sig: string; dataUrl: string | null }>;
   readonly pendingCommitsByConv: Map<string, Array<{ turnId: string; at: number }>>;
-  readonly verifiedNonForkCodexThreads: Set<string>;
   stateMutationNonce: number;
 }
 
@@ -97,7 +88,6 @@ export function createAppEngineRuntime(
     cachedSessionsByCamp: new Map(),
     cachedAvatarsByCard: new Map(),
     pendingCommitsByConv: new Map(),
-    verifiedNonForkCodexThreads: new Set(),
     stateMutationNonce: 1,
   };
 }
@@ -317,23 +307,6 @@ export function getStCatalog(rt: AppEngineRuntime, forceRefresh = false): Return
   return value;
 }
 
-export async function ensureCodexForkSynced(rt: AppEngineRuntime, threadId?: string): Promise<void> {
-  if (!threadId) return;
-  if (readSession(rt.store, threadId)) {
-    rt.verifiedNonForkCodexThreads.delete(threadId);
-    return;
-  }
-  if (rt.verifiedNonForkCodexThreads.has(threadId)) return;
-  const res = await syncForkIfNeeded(rt.store, threadId);
-  if (res.verifiedNonFork) {
-    if (rt.verifiedNonForkCodexThreads.size >= 256) {
-      const oldest = rt.verifiedNonForkCodexThreads.values().next().value;
-      if (oldest) rt.verifiedNonForkCodexThreads.delete(oldest);
-    }
-    rt.verifiedNonForkCodexThreads.add(threadId);
-  }
-}
-
 /**
  * Pure disk-mtime/size state fingerprint so independent OS processes (Sidecar, MCP Server,
  * Lifecycle Hooks) immediately observe each other's writes without cross-process IPC.
@@ -450,13 +423,6 @@ export function getBindableForegroundConversation(
   transcriptPath?: string;
 } | null {
   const { store } = rt;
-  if (sessionCtx.host === 'codex') {
-    if (!sessionCtx.threadId) return null;
-    const session = readSession(store, sessionCtx.threadId);
-    return session?.turnCount || session?.active
-      ? null
-      : { conversationId: 'codex:' + sessionCtx.threadId };
-  }
   if (sessionCtx.host === 'agy-sidecar') {
     const convId = (sessionCtx.conversationId || '').trim();
     if (!convId) return null;
@@ -493,39 +459,8 @@ export function trySilentBindForegroundConversation(
   const fg = getBindableForegroundConversation(rt, sessionCtx);
   if (!fg) {
     const hasConv =
-      sessionCtx.host === 'agy-sidecar'
-        ? Boolean(sessionCtx.conversationId?.trim())
-        : sessionCtx.host === 'codex'
-          ? Boolean(sessionCtx.threadId)
-          : false;
+      sessionCtx.host === 'agy-sidecar' ? Boolean(sessionCtx.conversationId?.trim()) : false;
     return { silentBound: false, reason: hasConv ? 'not_bindable' : 'no_conversation' };
-  }
-
-  if (sessionCtx.host === 'codex') {
-    const uiThread = sessionCtx.threadId;
-    if (!uiThread) return { silentBound: false, reason: 'no_conversation' };
-    const release = acquireCodexLock(store, uiThread);
-    try {
-      const session = bindDirector(
-        store,
-        uiThread,
-        targetCampId,
-        undefined,
-        true,
-        Boolean(opts?.cleanupEphemeralPrev),
-      );
-      if (opts?.initialMode) {
-        session.ooc = opts.initialMode === 'chat';
-        saveSession(store, session);
-      }
-      return { silentBound: true, ...boundBranch(store, session) };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const reason = msg.includes('剧目已有绑定') ? 'campaign_already_bound' : msg;
-      return { silentBound: false, reason };
-    } finally {
-      release();
-    }
   }
 
   const res = preBindConversationToCampaign({
@@ -633,16 +568,9 @@ export function buildStatePayload(
   const reqBranchId = explicitNone ? '' : opts.branchId?.trim() || '';
   const nowMs = Date.now();
 
-  const isCodexUi = sessionCtx.host === 'codex';
   const isAgySidecar = sessionCtx.host === 'agy-sidecar';
-  const uiThread = isCodexUi ? sessionCtx.threadId : undefined;
-  const session = uiThread ? readSession(store, uiThread) : null;
   const hookState = store.getHookState();
-  const activeTurnCtx = isCodexUi ? null : store.getActiveTurnContext();
-
-  if (isCodexUi) {
-    config.autoCheckUpdates = false;
-  }
+  const activeTurnCtx = store.getActiveTurnContext();
 
   const resolvedAgy = isAgySidecar
     ? resolveAgySidecarConversation(store, sessionCtx.conversationId, hookState, {
@@ -658,16 +586,6 @@ export function buildStatePayload(
     activeCampaign = null;
   } else if (reqCampId) {
     activeCampaign = store.getCampaign(reqCampId) || null;
-  } else if (isCodexUi) {
-    if (session) {
-      activeCampaign = store.getCampaign(session.campaignId) || null;
-      autoDetectedBranchId = session.branchId;
-    } else if (!opts.standby) {
-      activeCampaign =
-        (config.activeCampaignId ? store.getCampaign(config.activeCampaignId) : null) ||
-        campaigns[0] ||
-        null;
-    }
   } else if (isAgySidecar) {
     if (resolvedAgy?.campaign) {
       activeCampaign = resolvedAgy.campaign;
@@ -700,7 +618,7 @@ export function buildStatePayload(
   const arcNumbers = activeCampaign ? store.listArcNumbers(activeCampaign.id) : [];
 
   // Ensure branch DAG exists & sync any freshly Forked conversations from brain/ (debounced per campaign)
-  if (activeCampaign && !isCodexUi) {
+  if (activeCampaign) {
     const lastSyncAt = rt.lastBrainSyncByCamp.get(activeCampaign.id) || 0;
     const shouldSyncBrain =
       Boolean(opts.forceCatalogRefresh) || nowMs - lastSyncAt >= BRAIN_SYNC_TTL_MS;
@@ -729,10 +647,6 @@ export function buildStatePayload(
     if (!activeBranch) {
       activeBranch = store.getActiveBranch(activeCampaign.id);
     }
-  }
-
-  if (session && activeCampaign?.id === session.campaignId && activeBranch?.id === session.branchId) {
-    activeCampaign = { ...activeCampaign, mode: session.ooc ? 'chat' : 'theater' };
   }
 
   const branches = activeCampaign
@@ -818,25 +732,7 @@ export function buildStatePayload(
     (activeCard?.scenario.length || 0) +
     archive.length +
     4000;
-  const viewedSession =
-    isCodexUi && activeBranch?.conversationId?.startsWith('codex:')
-      ? readSession(store, activeBranch.conversationId.slice(6))
-      : null;
-  const usage = viewedSession?.usage;
-  const liveTelemetry = usage
-    ? {
-        realContextTokens: usage.total_tokens,
-        promptTokens: usage.input_tokens,
-        lastInputTokens: usage.input_tokens,
-        lastOutputTokens: usage.output_tokens,
-        lastCacheReadTokens: usage.cached_input_tokens,
-        cacheHitRatePct: usage.input_tokens
-          ? Math.round((100 * usage.cached_input_tokens) / usage.input_tokens)
-          : null,
-        totalUserTurns: viewedSession!.turnCount,
-        model: 'Codex',
-      }
-    : ancestry?.liveTelemetry || null;
+  const liveTelemetry = ancestry?.liveTelemetry || null;
 
   const activeTimelineId =
     activeBranch?.conversationId || ancestry?.liveTelemetry?.conversationId || null;
@@ -845,16 +741,14 @@ export function buildStatePayload(
         .map((id) => worldbooks.find((w) => w.id === id))
         .filter((w): w is WorldbookData => Boolean(w))
     : [];
-  const triggeredLore =
-    viewedSession?.lore ??
-    resolveTriggeredLore(
-      hookState,
-      activeCampaign,
-      activeTimelineId,
-      activeCard,
-      activeWorldbooks,
-      activeBranch?.arcNumber,
-    );
+  const triggeredLore = resolveTriggeredLore(
+    hookState,
+    activeCampaign,
+    activeTimelineId,
+    activeCard,
+    activeWorldbooks,
+    activeBranch?.arcNumber,
+  );
 
   let campaignSessions: ReturnType<typeof discoverAllCampaignSessions> = [];
   if (activeCampaign) {
@@ -866,9 +760,7 @@ export function buildStatePayload(
     ) {
       campaignSessions = cachedSess.value;
     } else {
-      campaignSessions = isCodexUi
-        ? []
-        : discoverAllCampaignSessions(activeCampaign, store, hookState);
+      campaignSessions = discoverAllCampaignSessions(activeCampaign, store, hookState);
       rt.cachedSessionsByCamp.set(activeCampaign.id, { at: nowMs, value: campaignSessions });
     }
   }
@@ -930,29 +822,17 @@ export function buildStatePayload(
     };
   });
 
-  const foregroundConversation = (() => {
-    if (isCodexUi) {
-      if (!uiThread) return null;
-      return {
-        conversationId: 'codex:' + uiThread,
-        campaignId: session?.campaignId || '',
-        ...(session?.branchId ? { branchId: session.branchId } : {}),
-        bindable: !session?.turnCount && !session?.active,
-        sessionInjected: Boolean(session?.turnCount),
-      };
-    }
-    if (isAgySidecar && resolvedAgy) {
-      return {
-        conversationId: resolvedAgy.conversationId,
-        campaignId: resolvedAgy.campaign?.id || '',
-        ...(resolvedAgy.branch?.id ? { branchId: resolvedAgy.branch.id } : {}),
-        bindable: resolvedAgy.bindable,
-        sessionInjected: resolvedAgy.sessionInjected,
-        ...(resolvedAgy.isArtStudio ? { isArtStudio: true } : {}),
-      };
-    }
-    return null;
-  })();
+  const foregroundConversation =
+    isAgySidecar && resolvedAgy
+      ? {
+          conversationId: resolvedAgy.conversationId,
+          campaignId: resolvedAgy.campaign?.id || '',
+          ...(resolvedAgy.branch?.id ? { branchId: resolvedAgy.branch.id } : {}),
+          bindable: resolvedAgy.bindable,
+          sessionInjected: resolvedAgy.sessionInjected,
+          ...(resolvedAgy.isArtStudio ? { isArtStudio: true } : {}),
+        }
+      : null;
 
   const cgSecrets = store.getCgSecrets();
   const effectiveCgPolicy = resolveCampaignCgPolicy(config, activeCampaign);
@@ -967,7 +847,6 @@ export function buildStatePayload(
 
   return {
     config,
-    ...(isCodexUi ? { codexReader: true } : {}),
     ...(isAgySidecar ? { agySidecar: true } : {}),
     ...(resolvedAgy?.isArtStudio ? { isArtStudioConversation: true } : {}),
     cgStatus: {

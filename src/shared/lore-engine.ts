@@ -616,11 +616,15 @@ export function buildWorldbookToc(
     excludeKeys?: Set<string>;
     excludeSourceGroups?: Set<string>;
     maxChars?: number;
+    /** Optional map from canonical lore key (`wb:id:uid` / `card:id:uid`) to absolute `.md` file path for direct `read_file` */
+    filePathByKey?: Map<string, string>;
   },
 ): { text: string; listedCount: number; totalDynamicCount: number } {
   const excluded = opts?.excludeKeys ?? new Set<string>();
   const excludedGroups = opts?.excludeSourceGroups ?? new Set<string>();
-  const maxChars = Math.max(400, opts?.maxChars ?? 4200);
+  const filePathByKey = opts?.filePathByKey;
+  const hasFilePaths = Boolean(filePathByKey && filePathByKey.size > 0);
+  const maxChars = Math.max(400, opts?.maxChars ?? (hasFilePaths ? 6400 : 4200));
   const dynamicEntries = allEntries.filter(
     (item) =>
       item.entry.enabled &&
@@ -633,8 +637,10 @@ export function buildWorldbookToc(
   }
 
   const header = [
-    `## 世界书动态词条目录索引（Worldbook TOC · 共 ${dynamicEntries.length} 条可按需检索）`,
-    '> 涉及下列词条的具体设定且当前上下文未展开全文时，鼓励落笔前调用 `rp_search_lore({ query })` 或 `rp_search_lore({ mode: "entry", entryKeys: [...] })` 查阅：',
+    `## 世界书动态词条目录索引（Worldbook TOC · 共 ${dynamicEntries.length} 条可按需查阅）`,
+    hasFilePaths
+      ? '> 涉及下列词条的具体设定且当前上下文未展开全文时，可直接并行 `read_file` 对应路径无截断精读（不确定词条名时再调 `rp_search_lore({ query })` 关键词定位）：'
+      : '> 涉及下列词条的具体设定且当前上下文未展开全文时，鼓励落笔前调用 `rp_search_lore({ query })` 或 `rp_search_lore({ mode: "entry", entryKeys: [...] })` 查阅：',
   ].join('\n');
 
   const lines: string[] = [header];
@@ -644,15 +650,18 @@ export function buildWorldbookToc(
   for (const item of dynamicEntries) {
     const keysPreview = item.entry.keys.slice(0, 4).join('/');
     const estK = (estimateTextTokens(item.entry.content) / 1000).toFixed(1);
-    const line = `- \`${item.key}\` **${item.entry.comment || item.entry.uid}**${
-      keysPreview ? `（${keysPreview}）` : ''
-    } [${estK}k tok]`;
+    const directPath = filePathByKey?.get(item.key);
+    const line = directPath
+      ? `- **${item.entry.comment || item.entry.uid}**${keysPreview ? `（${keysPreview}）` : ''} [${estK}k tok] → \`${directPath}\``
+      : `- \`${item.key}\` **${item.entry.comment || item.entry.uid}**${
+          keysPreview ? `（${keysPreview}）` : ''
+        } [${estK}k tok]`;
 
     const reserveFooter = 90;
     if (used + 1 + line.length + reserveFooter > maxChars && listed > 0) {
       const remaining = dynamicEntries.length - listed;
       lines.push(
-        `- _…其余 ${remaining} 条已省略，调用 \`rp_search_lore({ mode: "toc", offset: ${listed} })\` 可分页浏览。_`,
+        `- _…其余 ${remaining} 条已省略，调用 \`rp_search_lore({ mode: "toc", offset: ${listed} })\` 或关键词检索可继续定位。_`,
       );
       break;
     }

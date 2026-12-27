@@ -17,10 +17,6 @@ export type UiSessionContext =
       parentConversationId?: string;
     }
   | {
-      host: 'codex';
-      threadId?: string;
-    }
-  | {
       host: 'global';
     };
 

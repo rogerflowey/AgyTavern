@@ -1,6 +1,14 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { TavernStore } from '../shared/storage.js';
 import { listReferenceFiles } from '../shared/reference-reader.js';
+import { readBranchClearanceFromVars } from '../shared/reference-gate.js';
+import {
+  buildDirectorWorkspacePaths,
+  collectLoreEntryFilePaths,
+  ensureBranchStateWorkspace,
+  syncBranchHistoryProjection,
+} from '../shared/branch-workspace.js';
 import {
   buildNativeCompactionPreGuide,
   buildPostCheckpointRehydrationSections,
@@ -9,6 +17,7 @@ import {
   splitIntoHookChunks,
 } from '../shared/prompt-engine.js';
 import {
+  extractOocExcerptsFromTranscript,
   inspectTranscriptForStartEligibility,
   inspectUncommittedTurnForContinue,
   isSessionStartLostAfterRewind,
@@ -37,6 +46,10 @@ import {
   isRpSubcommandInput,
   wrapRpSubcommandStep,
 } from '../shared/rp-commands.js';
+import {
+  clearInflightStateWrite,
+  clearRecentTurnCommit,
+} from '../shared/state-sync-barrier.js';
 import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
 
 export interface PreInvocationPayload {
@@ -102,6 +115,13 @@ export async function runPreInvocation(
     if (!isNewQueuedUserTurn) {
       return {};
     }
+  }
+
+  // Start of a brand-new user turn (including post-Revert retries): clear any prior turn's
+  // same-turn commit marker & stale in-flight state-write locks for this conversation.
+  if (payload.conversationId) {
+    clearRecentTurnCommit(store.dataDir, payload.conversationId);
+    clearInflightStateWrite(store.dataDir, { conversationId: payload.conversationId });
   }
 
   const cfg = store.getConfig();
@@ -800,7 +820,33 @@ export async function runPreInvocation(
             cardId: card?.id || campaign.cardId,
             presetId: preset?.id || campaign.presetId || store.getConfig().activePresetId,
           });
-    const referenceFiles = listReferenceFiles(path.join(store.dataDir, 'references'));
+    const referenceFiles = listReferenceFiles(path.join(store.dataDir, 'references'), {
+      clearance: readBranchClearanceFromVars(campaignVars),
+    });
+    try {
+      ensureBranchStateWorkspace(store, campaign.id, branch.id, campaignVars);
+      const oocExcerpts = extractOocExcerptsFromTranscript(
+        payload.transcriptPath || branch.transcriptPath || convState.transcriptPath,
+        payload.conversationId || branch.conversationId,
+        40,
+      );
+      syncBranchHistoryProjection({
+        store,
+        campaign,
+        branch,
+        allAncestryTurns: [...priorArcTurns, ...arcTurns],
+        oocExcerpts,
+      });
+    } catch {
+      // non-fatal workspace sync
+    }
+    const workspacePaths = buildDirectorWorkspacePaths({
+      store,
+      campaign,
+      branch,
+      card,
+      worldbooks,
+    });
     const rehydration = buildPostCheckpointRehydrationSections({
       campaign,
       card,
@@ -815,6 +861,7 @@ export async function runPreInvocation(
       outputMode: 'chat_inline',
       branch,
       checkpointStepIndex: cpStep,
+      workspacePaths,
       ...(postCheckpointFloors.size > 0 ? { excludeTailFloors: postCheckpointFloors } : {}),
       ...(maxRehydrationBytes !== undefined ? { maxTotalBytes: maxRehydrationBytes } : {}),
     });
@@ -929,7 +976,7 @@ export async function runPreInvocation(
     } else if (pending.hadTransitionNote) {
       recoveryLines.push(
         `- 检测到上一轮你已在主对话框完整输出了本轮剧情正文（共 ${proseLen} 字，末尾停在「…${tailAnchor}」后的元数据预告处），仅因额度中断漏掉了 \`rp_commit_turn\` 调用。`,
-        `- **严禁重复输出、改写或续写任何剧情正文，也不要输出解释或道歉**！现在请**立即直接调用一次** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`，务必带上 ${continueRouteHint}），按当前预设契约完整填写上一轮对应的 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`/\`panels\`/\`panelPatches\` 等元数据（**切勿传入 \`game\` 或 \`userMessage\`**，服务端会自动抓取上一轮已输出的完整正文与玩家原输入并写入阅读器），工具返回后仅输出单个 \`✦\` 结束本轮。`,
+        `- **严禁重复输出、改写或续写任何剧情正文，也不要输出解释或道歉**！现在请**立即直接调用一次** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`，务必带上 ${continueRouteHint}），按当前预设契约完整填写上一轮对应的 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`/\`hud\` 等元数据（**切勿传入 \`game\` 或 \`userMessage\`**，服务端会自动抓取上一轮已输出的完整正文与玩家原输入并写入阅读器），工具返回后仅输出单个 \`✦\` 结束本轮。`,
       );
     } else {
       recoveryLines.push(
@@ -1086,6 +1133,31 @@ export async function runPreInvocation(
     !isSingleTurnOoc &&
     (cgPolicy.mode === 'suggest' ||
       (cgPolicy.mode === 'auto' && shouldAutoTriggerCg(store, campaign, branch, nextStoryFloor)));
+  // Lazily ensure Agent-Native branch `state/` and read-only `history/` exist on disk
+  // (covers existing campaigns bound before the Agent-Native workspace upgrade).
+  try {
+    ensureBranchStateWorkspace(store, campaign.id, branch.id);
+    const histIndexPath = path.join(store.branchDir(campaign.id, branch.id), 'history', 'index.md');
+    if (!fs.existsSync(histIndexPath)) {
+      const oocExcerpts = extractOocExcerptsFromTranscript(
+        payload.transcriptPath || branch.transcriptPath || convState.transcriptPath,
+        payload.conversationId || branch.conversationId,
+        40,
+      );
+      syncBranchHistoryProjection({
+        store,
+        campaign,
+        branch,
+        allAncestryTurns: [...priorArcTurns, ...arcTurns],
+        oocExcerpts,
+      });
+    }
+  } catch {
+    // non-fatal lazy workspace materialization
+  }
+
+  const loreFilePaths = collectLoreEntryFilePaths(store, card, worldbooks);
+
   const isRehydrationTurn = rehydrationSteps.length > 0;
   const tail = buildPreInvocationTail({
     campaign,
@@ -1112,6 +1184,7 @@ export async function runPreInvocation(
     suggestAmendHint:
       effectiveMode === 'theater' && arcTurns.length > 0 && (wasPrevOoc || mentionsRewrite),
     cgEligibleForCue,
+    loreFilePaths,
   });
 
   convState.campaignId = campaign.id;
