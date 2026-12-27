@@ -322,7 +322,7 @@ describe('Thin-stack context, directorNotes, lore budgets, and stability fixes',
       alreadyInjectedKeys: new Set(),
       estimatedArcTokens: 1000,
     });
-    expect(tail.text).toContain('正文末尾**勿写 `✦`**');
+    expect(tail.text).toContain('写完末尾另起一行落 `✦` 并同轮附带调用');
   });
 
   it('recognizes persistent OOC anchors in transcript recall and handles Turn-0 /rp fallback', async () => {
