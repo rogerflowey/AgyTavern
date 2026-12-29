@@ -615,7 +615,7 @@ describe('/continue quota & network interruption recovery', () => {
       const preText = (pre.injectSteps || []).map((s) => s.systemMessage?.systemMessage || '').join('\n');
       expect(preText).toContain('正文段末与末尾严禁写 `✦`');
       expect(preText).toContain('若中途需调用扩展工具（`rp_ext_call`），直接在该处停笔并在同一次回复内附带调用');
-      expect(preText).toContain('工具返回后仅输出单个 `✦` 结束本轮');
+      expect(preText).toContain('提交后本轮自动结束（未自动结束时仅输出单个 `✦`）');
 
       // Step 1: Part 1 ends at an unrolled 1d10 table with tcs=[]
       const part1 = [

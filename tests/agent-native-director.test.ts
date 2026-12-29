@@ -222,7 +222,8 @@ describe('Agent-Native rp-director: dynamic sandbox, branch workspace, history p
     expect(startText).toContain('工作区路径与 Agent-Native 文件通道');
     expect(startText).toContain(stateDir);
     expect(startText).toContain(path.join(historyDir, 'index.md'));
-    expect(startText).toContain(path.join(store.dataDir, 'references', 'rulebook', 'ch1.md'));
+    expect(startText).toContain(path.join(store.dataDir, 'references'));
+    expect(startText).toContain('`rulebook/ch1.md`');
     expect(startText).not.toContain('CL4.md');
 
     const mountedEntryFiles = fs
@@ -252,7 +253,8 @@ describe('Agent-Native rp-director: dynamic sandbox, branch workspace, history p
       fs.readdirSync(path.join(store.cardDir(card.id), 'lore'))[0],
     );
 
-    expect(startText).toContain(warpFile);
+    expect(startText).toContain(path.join(store.worldbookDir(mountedWb.id), 'entries'));
+    expect(startText).toContain(`\`${path.basename(warpFile)}\``);
 
     // 2. Unbound conversation (coding chat / rp-studio-editor) is NEVER blocked
     const unboundRead = await runPreToolUse(

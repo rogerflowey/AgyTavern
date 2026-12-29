@@ -6,7 +6,7 @@ import {
   splitIntoHookChunks,
   substituteBasicMacros,
 } from './prompt-engine.js';
-import { listReferenceFiles } from './reference-reader.js';
+import { listReferenceDeepShelves, listReferenceFiles } from './reference-reader.js';
 import { readBranchClearanceFromVars } from './reference-gate.js';
 import { runSessionStartProcessor } from './processor.js';
 import { listAvailableExtensions } from './extensions.js';
@@ -447,9 +447,11 @@ export async function bindConversationAndBuildSessionStart(params: {
           presetId: preset?.id || campaign.presetId || cfg.activePresetId,
         });
 
-  const referenceFiles = listReferenceFiles(path.join(store.dataDir, 'references'), {
+  const refsDirPath = path.join(store.dataDir, 'references');
+  const referenceFiles = listReferenceFiles(refsDirPath, {
     clearance: readBranchClearanceFromVars(campaignVars),
   });
+  const referenceDeepShelves = listReferenceDeepShelves(refsDirPath);
 
   // Materialize Agent-Native branch `state/` & read-only `history/` before injecting SessionStart paths
   try {
@@ -481,6 +483,9 @@ export async function bindConversationAndBuildSessionStart(params: {
     worldbooks,
   });
 
+  const includeOpeningGreeting =
+    handoffTail.length === 0 && !archiveMarkdown.trim() && effectiveArc <= 1;
+
   const built = buildSessionStartSections({
     campaign,
     card,
@@ -491,8 +496,10 @@ export async function bindConversationAndBuildSessionStart(params: {
     campaignVars,
     tasteAnchors,
     referenceFiles,
+    referenceDeepShelves,
     outputMode: 'chat_inline',
     branch: targetBranch,
+    includeOpeningGreeting,
     workspacePaths,
   });
 
@@ -630,7 +637,7 @@ export async function bindConversationAndBuildSessionStart(params: {
   if (otherBranchLinks) {
     cardLines.push(`> 🌳 **本剧目其他分支/历史对话（点击直跳）**：${otherBranchLinks}`);
   }
-  if (greeting && handoffTail.length === 0) {
+  if (greeting && includeOpeningGreeting) {
     cardLines.push('', '---', '', `**#0 开场白 · ${vars.char}**`, '', greeting);
   }
   injectSteps.push({

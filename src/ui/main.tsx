@@ -445,6 +445,7 @@ function AgyTavernApp() {
         exts: (next.extensions || []).map((e) => e.id).join(','),
         personaId: next.activeCampaign?.personaId || '',
         loreScanDepth: next.activeCampaign?.loreScanDepth,
+        loreInjectionMode: next.activeCampaign?.loreInjectionMode,
         loreMaxRecursion: next.activeCampaign?.loreMaxRecursion,
         injectTasteAnchors: next.activeCampaign?.injectTasteAnchors,
         keepTailTurns: next.activeCampaign?.keepTailTurns,

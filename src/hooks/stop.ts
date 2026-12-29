@@ -13,6 +13,7 @@ import {
 import { syncBranchHistoryProjection } from '../shared/branch-workspace.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
 import { mergeAmendProse } from '../shared/amend.js';
+import { clearRecentTurnCommit } from '../shared/state-sync-barrier.js';
 import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
 
 export interface StopPayload {
@@ -34,10 +35,10 @@ function buildStopContinuationReason(params: {
   const route = `\`campaignId: "${campaignId}", branchId: "${branchId}"\``;
 
   if (hasActiveExtensions) {
-    return `[系统自动补录] 本轮正文尚未提交 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出已写过的前文或道歉文字**：① 若当前停在中途需调用扩展工具的节点且还需续写下一段，请立即调用 \`mcp_agy-tavern_agy-tavern_rp_ext_call\` 并顺着结果续写（之后若再遇中途停笔调用，直接同轮附带调用，**段末严禁写 \`✦\`**）；② 若整楼正文已全部写完，请立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 ${route}）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`、\`hud\` 等，持久化面板与幕后手记如已在 \`state/\` 文件改过会自动同步，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`;
+    return `[系统自动补录] 请勿重复前文或道歉：①若中途待调扩展，立即调 \`mcp_agy-tavern_agy-tavern_rp_ext_call\` 并续写（段末禁写 \`✦\`）；②若正文已完，立即调 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（${route}，勿传 \`game\`）。`;
   }
 
-  return `[系统自动补录] 你刚才已在主对话框输出完本轮剧情正文，但漏掉了最后一步调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出任何正文或道歉文字**，现在立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 ${route}）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`、\`hud\` 等，持久化面板与幕后手记如已在 \`state/\` 文件改过会自动同步，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`;
+  return `[系统自动补录] 正文已输出，请勿重复正文或道歉，立即调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（${route}，勿传 \`game\`）提交元数据。`;
 }
 
 /**
@@ -49,7 +50,12 @@ export async function runStop(
   payload: StopPayload,
   workspaceRoot?: string,
 ): Promise<{ decision?: 'continue'; reason?: string }> {
-  if (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') {
+  const isCustomHookTerminate = payload.terminationReason === 'TERMINAL_CUSTOM_HOOK';
+  if (
+    payload.terminationReason &&
+    payload.terminationReason !== 'NO_TOOL_CALL' &&
+    !isCustomHookTerminate
+  ) {
     return {};
   }
 
@@ -83,6 +89,9 @@ export async function runStop(
       : undefined,
   );
   if (!captured?.streamedProse) {
+    if (payload.conversationId) {
+      clearRecentTurnCommit(store.dataDir, payload.conversationId);
+    }
     store.markConversationTurnFinished(payload.conversationId);
     return {};
   }
@@ -141,6 +150,7 @@ export async function runStop(
 
   if (
     !captured.latestCommittedTurnId &&
+    !isCustomHookTerminate &&
     allowAutoCommitRetry &&
     expectCommit &&
     !isSlashUtility &&
@@ -163,6 +173,9 @@ export async function runStop(
   }
 
   if (!captured.latestCommittedTurnId) {
+    if (payload.conversationId) {
+      clearRecentTurnCommit(store.dataDir, payload.conversationId);
+    }
     store.markConversationTurnFinished(payload.conversationId);
     return {};
   }
@@ -213,6 +226,9 @@ export async function runStop(
     if (payload.conversationId && convState?.pendingUserStepIndex !== undefined) {
       delete convState.pendingUserStepIndex;
       store.saveConversationHookState(payload.conversationId, convState);
+    }
+    if (payload.conversationId) {
+      clearRecentTurnCommit(store.dataDir, payload.conversationId);
     }
     store.markConversationTurnFinished(payload.conversationId);
     return {};
@@ -294,6 +310,9 @@ export async function runStop(
   if (payload.conversationId && convState?.pendingUserStepIndex !== undefined) {
     delete convState.pendingUserStepIndex;
     store.saveConversationHookState(payload.conversationId, convState);
+  }
+  if (payload.conversationId) {
+    clearRecentTurnCommit(store.dataDir, payload.conversationId);
   }
   store.markConversationTurnFinished(payload.conversationId);
 

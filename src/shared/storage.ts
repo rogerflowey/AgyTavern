@@ -843,7 +843,7 @@ export class TavernStore {
       rehydrationTailTokenBudget: 18000,
       warnTokenK: 300,
       loreScanDepth: 2,
-      loreInjectionMode: 'auto',
+      loreInjectionMode: 'pointer',
       loreScanScope: 'focused',
       loreMaxRecursion: 1,
       loreMaxTokensPerTurn: 8000,

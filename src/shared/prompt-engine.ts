@@ -40,7 +40,10 @@ import {
   formatLiveHudForRehydration,
   readLiveHudFromVars,
 } from './hud-state.js';
-import type { ReferenceFileInfo } from './reference-reader.js';
+import type {
+  ReferenceDeepShelfInfo,
+  ReferenceFileInfo,
+} from './reference-reader.js';
 import {
   discoverReferenceGateVaults,
   readBranchClearanceFromVars,
@@ -416,6 +419,118 @@ export function formatTieredHandoffTail(params: {
   };
 }
 
+const MAX_REF_FILES_PER_GROUP = 60;
+const MAX_TOTAL_REF_LINES = 120;
+
+function formatReferenceCatalogSection(params: {
+  referenceFiles?: ReferenceFileInfo[];
+  referenceDeepShelves?: ReferenceDeepShelfInfo[];
+  refsDir?: string;
+}): string {
+  const files = params.referenceFiles || [];
+  const deepShelves = params.referenceDeepShelves || [];
+  if (files.length === 0 && deepShelves.length === 0) return '';
+
+  const refsDir = params.refsDir;
+  const heading = refsDir
+    ? `## 外部参考资料目录（基目录：\`${refsDir}\`；长文件优先 \`grep_search\` 定位行号后按行段 \`read_file\`）`
+    : '## 外部参考资料目录（长文件优先 `grep_search` 定位行号后按行段 `read_file`）';
+
+  const formatSizeTag = (sizeBytes: number): string =>
+    sizeBytes >= 10 * 1024 ? ` [${Math.round(sizeBytes / 1024)}KB]` : '';
+
+  const groups: Array<{ topDir: string; items: ReferenceFileInfo[] }> = [];
+  const groupMap = new Map<string, { topDir: string; items: ReferenceFileInfo[] }>();
+  for (const f of files) {
+    const slashIdx = f.relPath.indexOf('/');
+    const topDir = slashIdx > 0 ? f.relPath.slice(0, slashIdx) : '';
+    let grp = groupMap.get(topDir);
+    if (!grp) {
+      grp = { topDir, items: [] };
+      groupMap.set(topDir, grp);
+      groups.push(grp);
+    }
+    grp.items.push(f);
+  }
+
+  const deepByTopDir = new Map<string, ReferenceDeepShelfInfo[]>();
+  const standaloneDeep: ReferenceDeepShelfInfo[] = [];
+  for (const ds of deepShelves) {
+    const slashIdx = ds.relDir.indexOf('/');
+    const topDir = slashIdx > 0 ? ds.relDir.slice(0, slashIdx) : ds.relDir;
+    if (groupMap.has(topDir)) {
+      const list = deepByTopDir.get(topDir) || [];
+      list.push(ds);
+      deepByTopDir.set(topDir, list);
+    } else {
+      standaloneDeep.push(ds);
+    }
+  }
+
+  const lines: string[] = [heading];
+  let emittedFiles = 0;
+
+  for (const grp of groups) {
+    const grpDeep = deepByTopDir.get(grp.topDir) || [];
+    const useSubHeading = Boolean(grp.topDir && grp.items.length >= 4);
+    const remainingBudget = Math.max(0, MAX_TOTAL_REF_LINES - emittedFiles);
+
+    if (useSubHeading) {
+      const grpBaseDir = refsDir ? path.join(refsDir, grp.topDir) : '';
+      lines.push(
+        grpBaseDir
+          ? `### \`${grp.topDir}/\`（${grp.items.length} 份 · 基目录：\`${grpBaseDir}\`）`
+          : `### \`${grp.topDir}/\`（${grp.items.length} 份）`,
+      );
+      const take = Math.min(grp.items.length, MAX_REF_FILES_PER_GROUP, remainingBudget);
+      const prefixLen = grp.topDir.length + 1;
+      for (let i = 0; i < take; i += 1) {
+        const f = grp.items[i];
+        lines.push(`- \`${f.relPath.slice(prefixLen)}\`${formatSizeTag(f.sizeBytes)}`);
+      }
+      emittedFiles += take;
+      if (take < grp.items.length) {
+        lines.push(
+          `- _…其余 ${grp.items.length - take} 份位于该目录，请用 \`grep_search\` 检索定位。_`,
+        );
+      }
+      for (const ds of grpDeep) {
+        const innerDir = ds.relDir.startsWith(`${grp.topDir}/`)
+          ? ds.relDir.slice(prefixLen)
+          : ds.relDir;
+        lines.push(
+          `- \`${innerDir}/\`（深层子目录：${ds.childDirs.map((d) => `\`${d}/\``).join('、')} · 共 ${ds.deepFileCount} 份，请用 \`grep_search\` 检索后局部 \`read_file\`）`,
+        );
+      }
+    } else {
+      const take = Math.min(grp.items.length, MAX_REF_FILES_PER_GROUP, remainingBudget);
+      for (let i = 0; i < take; i += 1) {
+        const f = grp.items[i];
+        lines.push(`- \`${f.relPath}\`${formatSizeTag(f.sizeBytes)}`);
+      }
+      emittedFiles += take;
+      if (take < grp.items.length) {
+        lines.push(
+          `- _…其余 ${grp.items.length - take} 份位于参考资料目录，请用 \`grep_search\` 检索定位。_`,
+        );
+      }
+      for (const ds of grpDeep) {
+        lines.push(
+          `- \`${ds.relDir}/\`（深层子目录：${ds.childDirs.map((d) => `\`${d}/\``).join('、')} · 共 ${ds.deepFileCount} 份，请用 \`grep_search\` 检索后局部 \`read_file\`）`,
+        );
+      }
+    }
+  }
+
+  for (const ds of standaloneDeep) {
+    lines.push(
+      `- \`${ds.relDir}/\`（深层子目录：${ds.childDirs.map((d) => `\`${d}/\``).join('、')} · 共 ${ds.deepFileCount} 份，请用 \`grep_search\` 检索后局部 \`read_file\`）`,
+    );
+  }
+
+  return lines.join('\n');
+}
+
 export function buildSessionStartSections(params: {
   campaign: CampaignMeta;
   card: CharacterCardData | null;
@@ -426,6 +541,7 @@ export function buildSessionStartSections(params: {
   campaignVars?: Record<string, unknown>;
   tasteAnchors?: string;
   referenceFiles?: ReferenceFileInfo[];
+  referenceDeepShelves?: ReferenceDeepShelfInfo[];
   outputMode?: OutputMode;
   branch?: CampaignBranch | null;
   includeOpeningGreeting?: boolean;
@@ -446,12 +562,18 @@ export function buildSessionStartSections(params: {
     campaignVars,
     tasteAnchors,
     referenceFiles,
+    referenceDeepShelves,
     branch,
-    includeOpeningGreeting = true,
+    includeOpeningGreeting,
     workspacePaths,
   } = params;
   const effectiveArc = branch?.arcNumber ?? campaign.arcNumber;
   const effectiveCompactions = branch?.compactionCount ?? campaign.compactionCount;
+  // Invariant: never inject `#0` opening greeting into a continuing arc/handoff unless explicitly forced.
+  const shouldIncludeOpeningGreeting =
+    includeOpeningGreeting !== undefined
+      ? includeOpeningGreeting
+      : handoffTail.length === 0 && !archiveMarkdown.trim() && effectiveArc <= 1;
   const vars = {
     user: campaign.userName || 'User',
     char: card?.name || campaign.name || 'Character',
@@ -500,32 +622,25 @@ export function buildSessionStartSections(params: {
   contracts.push(
     [
       '【当前输出通道：主对话框逐字流式（最高优先级，覆盖旧酒馆 XML/JSON 标签要求）】',
-      '- 正文模式下，请直接在主聊天框逐字流式输出**纯净自然排版**的主剧情正文，**严禁输出 `<game>`、`</game>`、`<options>`、`<comment>` 等旧酒馆 XML 外壳标签**，也不要把正文隐藏到工具参数里。',
-      workspacePaths
-        ? `- **状态动静分层**：高频数值/资源/态势（如 HP、AC、浊度、弹夹、先攻等）直接在 \`rp_commit_turn.hud\` 提交增量（未传键自动继承、传 \`null\` 删除），作为面板的引用变量（不另渲染多余 UI 条）；低频结构化面板与幕后手记以原生 Markdown 文件存于 \`${workspacePaths.stateDir}\`（\`${workspacePaths.panelsDir}/<key>.md\` 与 \`${workspacePaths.directorNotesFile}\`），面板内用 \`{{hud.<key>}}\` 或 \`{{hud.<key>|默认值}}\` 引用实时数值，常规数值变动完全无需 \`edit_file\`；确需改文件时，**优先在动笔写正文前**与查资料/暗骰一起静默完成 \`write_file\`/\`edit_file\`（避免正文后再出文件编辑步骤被宿主折叠进工作过程），随本楼 \`rp_commit_turn\` 自动拍快照并支持 Fork/Revert 回滚。`
-        : '- **状态动静分层**：高频数值/资源/态势在 `rp_commit_turn.hud` 提交增量（未传自动继承、传 `null` 删除）；低频结构化面板与幕后手记以原生 Markdown 文件存于分支 `state/` 目录（面板内支持 `{{hud.<key>}}` 实时联动渲染），确需改结构文件时**优先在动笔写正文前**静默 `edit_file`/`write_file`，正文写完直接单调 `rp_commit_turn`。',
-      '- 正文写完后（**正文末尾严禁提前写 `✦`**），**必须在同一次响应内立即附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）提交本轮瞬时元数据与高频 `hud` 增量（按当前预设契约填写 `options`、`comment`、`location`/`timeOfDay`/`mood`/`outfit`/`summary`、`tags`、`hud` 及可选一次性 `panels`，**无需重复传入 `game`**；**严禁写“本轮正文已完成，以下提交元数据”等预告语**）。',
-      '- 工具返回后，**仅输出单个 `✦` 结束本轮**（不要再输出任何文字、总结或道歉）。',
-      '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
+      '- 正文模式：直接在主对话框流式输出纯净自然排版正文；严禁 `<game>` / `<options>` / `<comment>` 等旧 XML 标签、严禁正文末尾提前写 `✦`、严禁输出“本轮正文已完成/以下提交元数据”等预告语。',
+      '- 状态与提交：高频数值增量传 `rp_commit_turn.hud`（面板 `{{hud.<key>}}` 自动联动）；低频 `state/` 结构文件优先在**动笔写正文前**静默 `write_file`/`edit_file`。正文写完后立即在同一次响应内调用 `mcp_agy-tavern_agy-tavern_rp_commit_turn`（`rp_commit_turn`，勿传 `game`），提交后自动结束（未自动结束时仅输出单个 `✦`）。',
+      '- OOC 模式（`/ooc ...` 或持久 OOC）：直接自然回复讨论，不推进正文，不调用 `rp_commit_turn`。',
     ].join('\n'),
   );
   sections.push('## 输出与模式契约\n' + contracts.join('\n\n'));
 
   if (workspacePaths) {
     const wsLines: string[] = [
-      '## 工作区路径与 Agent-Native 文件通道（原生 `read_file` / `edit_file` / `write_file`）',
-      '- **参考书库（只读）**：`' + workspacePaths.refsDir + '`（直接 `read_file` 对应路径无截断精读，无需走 MCP 翻页）',
+      '## 工作区路径与 Agent-Native 文件通道',
+      `- **参考书库（只读）**：\`${workspacePaths.refsDir}\`（大文件先 \`grep_search\` 定位行号再局部 \`read_file\`）`,
       ...(workspacePaths.loreDirs.length > 0
         ? [
-            '- **当前剧目挂载词条目录（只读）**：' +
+            '- **挂载词条目录（只读）**：' +
               workspacePaths.loreDirs.map((d) => `${d.label} \`${d.dir}\``).join('；'),
           ]
         : []),
-      `- **当前分支只读历史投影**：索引 \`${workspacePaths.historyIndexFile}\` · 单楼原文 \`${workspacePaths.historyFloorsDir}/001.md\` · OOC 记录 \`${workspacePaths.historyOocFile}\`（已过滤废线与旧版，跨多楼模糊关键词检索时可用 \`rp_recall_floors\` 定位后再 \`read_file\`）`,
-      `- **当前分支唯一可写状态工作区**：\`${workspacePaths.stateDir}\``,
-      `  - 私密幕后手记（玩家绝不可见）：\`${workspacePaths.directorNotesFile}\``,
-      `  - 持久化状态面板目录：\`${workspacePaths.panelsDir}/<key>.md\`（低频结构变化时**优先在动笔写正文前**静默用 \`write_file\` / \`edit_file\` 更新；高频数值直接放 \`rp_commit_turn.hud\`，面板内写 \`{{hud.<key>}}\` 或 \`{{hud.<key>|默认值}}\` 实时联动渲染）`,
-      `  - 其他私密演草（可选）：\`${workspacePaths.stateDir}/notes/*.md\`（同享楼层快照与 Fork/Revert 回滚）`,
+      `- **本分支历史投影（只读）**：索引 \`${workspacePaths.historyIndexFile}\` · 单楼 \`${workspacePaths.historyFloorsDir}/001.md\` · OOC \`${workspacePaths.historyOocFile}\``,
+      `- **本分支唯一可写状态区（\`state/\`）**：\`${workspacePaths.stateDir}\`（幕后手记 \`director-notes.md\` · 持久化面板 \`panels/<key>.md\` · 可选演草 \`notes/*.md\`）`,
       ...(() => {
         const clearance = readBranchClearanceFromVars(campaignVars);
         const vaults = discoverReferenceGateVaults(workspacePaths.refsDir, clearance);
@@ -537,10 +652,9 @@ export function buildSessionStartSections(params: {
             ? ` · 单条已解封：${clearance.unlocked.map((u) => `\`${u}\``).join('、')}`
             : '';
         return [
-          `- **密级门禁状态**：当前分支 \`CL-${clearance.level}\`${unlockedStr}（受 \`.gate.json\` 保护的未解封档案会被门禁拦截或弹窗确认，严禁提前偷看或编造；玩家可随时用 \`/rp clearance\` / \`/rp unlock\` 调整）`,
+          `- **密级门禁状态**：当前分支 \`CL-${clearance.level}\`${unlockedStr}（受 \`.gate.json\` 保护的未解封档案严禁提前偷看或编造；玩家可用 \`/rp clearance\` / \`/rp unlock\` 调整）`,
         ];
       })(),
-      '- _安全边界：仅限修改当前分支 `state/` 下的文本文件；角色卡、世界书、参考书库与历史投影均为只读。_',
     ];
     sections.push(wsLines.join('\n'));
   }
@@ -613,26 +727,13 @@ export function buildSessionStartSections(params: {
     }
   }
 
-  if (referenceFiles && referenceFiles.length > 0) {
-    const refLines = referenceFiles.slice(0, 24).map((f) => {
-      const kb = Math.max(0.1, f.sizeBytes / 1024).toFixed(1);
-      if (workspacePaths) {
-        const absRef = path.join(workspacePaths.refsDir, f.relPath);
-        return `- \`${absRef}\` [${kb} KB]`;
-      }
-      return `- \`${f.relPath}\` [${kb} KB]`;
-    });
-    if (referenceFiles.length > 24) {
-      refLines.push(
-        workspacePaths
-          ? `- _…其余 ${referenceFiles.length - 24} 份公开参考文件位于 \`${workspacePaths.refsDir}\`。_`
-          : `- _…其余 ${referenceFiles.length - 24} 份公开参考文件位于参考资料目录。_`,
-      );
-    }
-    sections.push(
-      '## 外部参考资料目录（可直接 `read_file` 按行范围无截断翻阅）\n' +
-        refLines.join('\n'),
-    );
+  const refCatalogText = formatReferenceCatalogSection({
+    referenceFiles,
+    referenceDeepShelves,
+    refsDir: workspacePaths?.refsDir,
+  });
+  if (refCatalogText) {
+    sections.push(refCatalogText);
   }
 
   if (archiveMarkdown.trim()) {
@@ -696,7 +797,7 @@ export function buildSessionStartSections(params: {
 
   // Opening Scene (#0)
   const greeting =
-    includeOpeningGreeting && card
+    shouldIncludeOpeningGreeting && card
       ? campaign.greetingIndex > 0 && card.alternateGreetings[campaign.greetingIndex - 1]
         ? card.alternateGreetings[campaign.greetingIndex - 1]
         : card.firstMessage || ''
@@ -785,6 +886,7 @@ export function buildSessionStartBundle(params: {
   campaignVars?: Record<string, unknown>;
   tasteAnchors?: string;
   referenceFiles?: ReferenceFileInfo[];
+  referenceDeepShelves?: ReferenceDeepShelfInfo[];
   outputMode?: OutputMode;
 }): {
   chunks: string[];
@@ -823,6 +925,8 @@ export function buildPreInvocationTail(params: {
   isSingleTurnOoc?: boolean;
   modeSwitchNotice?: string;
   skipLoreScan?: boolean;
+  /** Force pointer-only clues (e.g. OOC turns) so passing mentions never auto-expand full lore or burn arc budget */
+  forcePointerMode?: boolean;
   /** Active branch ID for unambiguous concurrent multi-conversation tool routing */
   branchId?: string;
   /** When true (right after /ooc or when user asks to rewrite), append a 1-line amend hint */
@@ -853,6 +957,7 @@ export function buildPreInvocationTail(params: {
     isSingleTurnOoc = false,
     modeSwitchNotice,
     skipLoreScan = false,
+    forcePointerMode = false,
     branchId,
     suggestAmendHint = false,
     cgEligibleForCue = false,
@@ -866,7 +971,9 @@ export function buildPreInvocationTail(params: {
   const sub = (s: string) => substituteBasicMacros(s, vars);
 
   const allLore = collectAllLoreEntriesAnnotated(card, worldbooks);
-  const loreInjectionMode = campaign.loreInjectionMode ?? 'auto';
+  const loreInjectionMode = forcePointerMode
+    ? 'pointer'
+    : (campaign.loreInjectionMode ?? 'pointer');
   const isPointerMode = loreInjectionMode === 'pointer';
 
   const loreScan = skipLoreScan
@@ -952,8 +1059,8 @@ export function buildPreInvocationTail(params: {
     const hasActiveExtensions = (campaign.activeExtensionIds || []).length > 0;
     ruleLines.push(
       hasActiveExtensions
-        ? `[本轮锚点 · 正文流式模式（必守）] 先在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 标签，**正文段末与末尾严禁写 \`✦\`**）；若中途需调用扩展工具（\`rp_ext_call\`），直接在该处停笔并在同一次回复内附带调用，拿到结果后继续续写；整楼写完后**必须在同一次回复内直接附带调用** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，工具返回后仅输出单个 \`✦\` 结束本轮。`
-        : `[本轮锚点 · 正文流式模式（必守）] 先在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 标签，**正文末尾严禁写 \`✦\`**），写完后**必须在同一次回复内直接附带调用** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，工具返回后仅输出单个 \`✦\` 结束本轮。`,
+        ? `[本轮锚点 · 正文流式模式（必守）] 先在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 标签，**正文段末与末尾严禁写 \`✦\`**）；若中途需调用扩展工具（\`rp_ext_call\`），直接在该处停笔并在同一次回复内附带调用，拿到结果后继续续写；整楼写完后**必须在同一次回复内直接附带调用** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，提交后本轮自动结束（未自动结束时仅输出单个 \`✦\`）。`
+        : `[本轮锚点 · 正文流式模式（必守）] 先在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 标签，**正文末尾严禁写 \`✦\`**），写完后**必须在同一次回复内直接附带调用** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，提交后本轮自动结束（未自动结束时仅输出单个 \`✦\`）。`,
     );
     if (suggestAmendHint) {
       ruleLines.push(
@@ -1294,6 +1401,7 @@ export function buildPostCheckpointRehydrationSections(params: {
   campaignVars?: Record<string, unknown>;
   tasteAnchors?: string;
   referenceFiles?: ReferenceFileInfo[];
+  referenceDeepShelves?: ReferenceDeepShelfInfo[];
   outputMode?: OutputMode;
   branch?: CampaignBranch | null;
   checkpointStepIndex: number;
@@ -1384,6 +1492,7 @@ export function buildPostCheckpointRehydrationSections(params: {
       campaignVars: params.campaignVars,
       tasteAnchors: params.tasteAnchors,
       referenceFiles: params.referenceFiles,
+      referenceDeepShelves: params.referenceDeepShelves,
       outputMode: params.outputMode,
       branch: params.branch,
       includeOpeningGreeting: false,
@@ -1433,6 +1542,7 @@ export function buildPostCheckpointRehydrationSections(params: {
     campaignVars: params.campaignVars,
     tasteAnchors: params.tasteAnchors,
     referenceFiles: params.referenceFiles,
+    referenceDeepShelves: params.referenceDeepShelves,
     outputMode: params.outputMode,
     branch: params.branch,
     includeOpeningGreeting: !hasAnyPriorTurns,

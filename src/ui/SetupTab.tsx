@@ -892,8 +892,11 @@ export const SetupTab: React.FC<SetupTabProps> = ({
 
   // Worldbook create + lore scan settings
   const [creatingWbName, setCreatingWbName] = useState<string | null>(null);
-  const [loreScanDepthDraft, setLoreScanDepthDraft] = useState<number>(camp?.loreScanDepth ?? 3);
-  const [loreMaxRecDraft, setLoreMaxRecDraft] = useState<number>(camp?.loreMaxRecursion ?? 2);
+  const [loreScanDepthDraft, setLoreScanDepthDraft] = useState<number>(camp?.loreScanDepth ?? 2);
+  const [loreMaxRecDraft, setLoreMaxRecDraft] = useState<number>(camp?.loreMaxRecursion ?? 1);
+  const [loreInjectionModeDraft, setLoreInjectionModeDraft] = useState<'auto' | 'pointer'>(
+    camp?.loreInjectionMode ?? 'pointer',
+  );
 
   // Preset create + search + category fold state
   const [creatingPreset, setCreatingPreset] = useState<{
@@ -1094,12 +1097,13 @@ export const SetupTab: React.FC<SetupTabProps> = ({
 
   // Sync campaign-scoped drafts when switching campaigns (never clobber manual export dropdown choice!)
   useEffect(() => {
-    setLoreScanDepthDraft(camp?.loreScanDepth ?? 3);
-    setLoreMaxRecDraft(camp?.loreMaxRecursion ?? 2);
+    setLoreScanDepthDraft(camp?.loreScanDepth ?? 2);
+    setLoreMaxRecDraft(camp?.loreMaxRecursion ?? 1);
+    setLoreInjectionModeDraft(camp?.loreInjectionMode ?? 'pointer');
     if (camp?.cardId) {
       setExportCardId(camp.cardId);
     }
-  }, [camp?.id, camp?.cardId, camp?.loreScanDepth, camp?.loreMaxRecursion]);
+  }, [camp?.id, camp?.cardId, camp?.loreScanDepth, camp?.loreMaxRecursion, camp?.loreInjectionMode]);
 
   // Fallback-fill export selectors only when empty or pointing to a deleted asset
   useEffect(() => {
@@ -3575,7 +3579,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
             </p>
             <div className="form-row-2" style={{ marginBottom: 10 }}>
               <label className="form-field">
-                <span>关键词回溯轮数（0–20，默认 3）</span>
+                <span>关键词回溯轮数（0–20，默认 2）</span>
                 <input
                   type="number"
                   min={0}
@@ -3587,7 +3591,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 />
               </label>
               <label className="form-field">
-                <span>词条联动触发层数（0–5，默认 2）</span>
+                <span>词条联动触发层数（0–5，默认 1）</span>
                 <input
                   type="number"
                   min={0}
@@ -3599,6 +3603,18 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 />
               </label>
             </div>
+            <label className="form-field" style={{ marginBottom: 10 }}>
+              <span>命中词条注入模式（OOC 轮始终仅给线索路径）</span>
+              <select
+                value={loreInjectionModeDraft}
+                onChange={(e) =>
+                  setLoreInjectionModeDraft(e.target.value === 'auto' ? 'auto' : 'pointer')
+                }
+              >
+                <option value="pointer">线索路径按需直读（pointer · 默认，最省上下文）</option>
+                <option value="auto">自动展开词条正文（auto · 受每轮/每段预算限制）</option>
+              </select>
+            </label>
             <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
               <button
                 className="btn sm primary"
@@ -3608,6 +3624,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                     action: 'update',
                     loreScanDepth: loreScanDepthDraft,
                     loreMaxRecursion: loreMaxRecDraft,
+                    loreInjectionMode: loreInjectionModeDraft,
                   })
                 }
               >

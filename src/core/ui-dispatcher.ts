@@ -483,6 +483,7 @@ export async function handleUiDispatch(
           authorsNote: prev.authorsNote,
           ...(prev.personaId ? { personaId: prev.personaId } : {}),
           ...(prev.loreScanDepth !== undefined ? { loreScanDepth: prev.loreScanDepth } : {}),
+          ...(prev.loreInjectionMode ? { loreInjectionMode: prev.loreInjectionMode } : {}),
           ...(prev.loreMaxRecursion !== undefined
             ? { loreMaxRecursion: prev.loreMaxRecursion }
             : {}),
@@ -823,6 +824,9 @@ export async function handleUiDispatch(
           ...(typeof args.warnTokenK === 'number' ? { warnTokenK: args.warnTokenK } : {}),
           ...(scanDepth !== undefined
             ? { loreScanDepth: Math.max(0, Math.min(20, Math.round(scanDepth))) }
+            : {}),
+          ...(args.loreInjectionMode === 'auto' || args.loreInjectionMode === 'pointer'
+            ? { loreInjectionMode: args.loreInjectionMode }
             : {}),
           ...(maxRecursion !== undefined
             ? { loreMaxRecursion: Math.max(0, Math.min(5, Math.round(maxRecursion))) }

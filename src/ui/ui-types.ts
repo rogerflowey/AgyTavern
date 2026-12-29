@@ -433,6 +433,7 @@ export interface StudioState {
     keepTailTurns: number;
     warnTokenK: number;
     loreScanDepth?: number;
+    loreInjectionMode?: 'auto' | 'pointer';
     loreMaxRecursion?: number;
     injectTasteAnchors?: boolean;
     compactionCount: number;

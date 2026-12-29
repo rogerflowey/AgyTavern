@@ -1,4 +1,5 @@
 import type { RpMode, StoryTurn } from './types.js';
+import { formatPanelForModelText } from './panel-ledger.js';
 
 export const MAX_SAFE_MCP_RECALL_CHARS = 3400;
 
@@ -265,7 +266,7 @@ function formatSingleHit(hit: RecallHit, summaryOnly = false, includePanels = fa
       lines.push('- **该楼面板快照**:');
       for (const p of turn.panels) {
         const keyPart = p.key ? ` (\`${p.key}\`)` : '';
-        lines.push(`#### ${p.title}${keyPart}\n${String(p.content || '').trim()}`);
+        lines.push(`#### ${p.title}${keyPart}\n${formatPanelForModelText(p)}`);
       }
     } else {
       const panelNames = turn.panels

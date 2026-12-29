@@ -144,7 +144,10 @@ describe('AgyTavern Core & Hooks', () => {
         importedAt: new Date().toISOString(),
       });
 
-      const camp = store.createCampaign({ name: '雨夜书馆', cardId: card.id, userName: '陈墨' });
+      const camp = store.saveCampaign({
+        ...store.createCampaign({ name: '雨夜书馆', cardId: card.id, userName: '陈墨' }),
+        loreInjectionMode: 'auto',
+      });
 
       // 1. SessionStart stays silent (Option B), while /rp-start binds and injects static card + constant lore
       const silentStart = await runSessionStart({ conversationId: 'conv-1' }, tmpRoot);
@@ -487,7 +490,10 @@ describe('AgyTavern Core & Hooks', () => {
         importedAt: new Date().toISOString(),
       });
 
-      const camp = store.createCampaign({ name: '分支测试局', cardId: card.id });
+      const camp = store.saveCampaign({
+        ...store.createCampaign({ name: '分支测试局', cardId: card.id }),
+        loreInjectionMode: 'auto',
+      });
 
       // 1. parseCommittedRefFromText supports both [id:...] and legacy floor-only text
       expect(
@@ -786,32 +792,38 @@ describe('AgyTavern Core & Hooks', () => {
       expect(jumpMd).toContain('conversation://conv-stream-arc2');
       expect(jumpMd).toContain('当前对话');
 
-      // 2. Single-turn `/ooc <msg>` switches ONLY that turn to OOC and DOES trigger dynamic lore so AI can discuss canon accurately
+      // 2. Single-turn `/ooc <msg>` switches ONLY that turn to OOC and emits pointer-only clues
+      //    (never auto-expands full lore bodies or burns arc Lore dedup/budget during OOC!)
       const preOocSingle = await runPreInvocation(
         { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '/ooc 先聊一下怀表这个伏笔怎么埋' },
         tmpRoot,
       );
       expect(preOocSingle.injectSteps?.length).toBe(1);
       expect(preOocSingle.injectSteps?.[0].systemMessage.systemMessage).toContain('单轮 OOC 讨论');
-      expect(preOocSingle.injectSteps?.[0].systemMessage.systemMessage).toContain('怀表会在午夜停摆');
+      expect(preOocSingle.injectSteps?.[0].systemMessage.systemMessage).toContain('银怀表设定');
+      expect(preOocSingle.injectSteps?.[0].systemMessage.systemMessage).not.toContain('怀表会在午夜停摆');
       expect(store.getCampaign(camp.id)?.mode).toBe('theater');
 
-      // 3. Next normal turn automatically returns to Theater and does NOT re-inject lore already triggered in OOC
+      // 3. Next normal turn automatically returns to Theater (default pointer mode emits clue path without full dump)
       const preTheater = await runPreInvocation(
         { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '我拿出银怀表。' },
         tmpRoot,
       );
       expect(preTheater.injectSteps?.length).toBe(1);
       expect(preTheater.injectSteps?.[0].systemMessage.systemMessage).toContain('正文流式模式');
+      expect(preTheater.injectSteps?.[0].systemMessage.systemMessage).toContain('银怀表设定');
       expect(preTheater.injectSteps?.[0].systemMessage.systemMessage).not.toContain('怀表会在午夜停摆');
 
-      // Enabling showLoreTriggerNotice adds the user_markdown notice when lore triggers
+      // Enabling showLoreTriggerNotice adds the user_markdown notice when lore auto-expands in 'auto' mode
       store.saveConfig({ showLoreTriggerNotice: true });
-      const campNotice = store.createCampaign({
-        name: '雨夜流式局 · 提示测试',
-        cardId: card.id,
-        presetId: preset.id,
-        userName: '陈墨',
+      const campNotice = store.saveCampaign({
+        ...store.createCampaign({
+          name: '雨夜流式局 · 提示测试',
+          cardId: card.id,
+          presetId: preset.id,
+          userName: '陈墨',
+        }),
+        loreInjectionMode: 'auto',
       });
       await runPreInvocation(
         { conversationId: 'conv-notice', invocationNum: 0, lastUserInput: `/rp-start ${campNotice.id}` },
@@ -825,7 +837,7 @@ describe('AgyTavern Core & Hooks', () => {
       expect(String(preWithNotice.injectSteps?.[1].systemMessage.metadata?.user_markdown)).toContain('银怀表设定');
       store.saveConfig({ activeCampaignId: camp.id });
 
-      // 4. `/ooc on` and `/ooc off` toggle persistent campaign mode, and persistent OOC also triggers dynamic lore
+      // 4. `/ooc on` and `/ooc off` toggle persistent campaign mode, and persistent OOC emits pointer clues only
       await runPreInvocation(
         { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '/ooc on' },
         tmpRoot,
@@ -836,7 +848,8 @@ describe('AgyTavern Core & Hooks', () => {
         tmpRoot,
       );
       expect(preOocPersistent.injectSteps?.[0].systemMessage.systemMessage).toContain('持久 OOC 模式');
-      expect(preOocPersistent.injectSteps?.[0].systemMessage.systemMessage).toContain('铜钥匙可以打开地下室暗门');
+      expect(preOocPersistent.injectSteps?.[0].systemMessage.systemMessage).toContain('铜钥匙设定');
+      expect(preOocPersistent.injectSteps?.[0].systemMessage.systemMessage).not.toContain('铜钥匙可以打开地下室暗门');
       await runPreInvocation(
         { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '/ooc off' },
         tmpRoot,

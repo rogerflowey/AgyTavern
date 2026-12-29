@@ -992,6 +992,9 @@ async function handleTool(req: CallToolRequest) {
                 ...(typeof p.key === 'string' && p.key.trim() ? { key: p.key.trim() } : {}),
                 title: String(p.title || '').trim(),
                 content: String(p.content || '').trim(),
+                ...(typeof p.textSummary === 'string' && p.textSummary.trim()
+                  ? { textSummary: p.textSummary.trim() }
+                  : {}),
                 collapsible: p.collapsible !== false,
                 defaultCollapsed: Boolean(p.defaultCollapsed),
                 ...(p.priority === 'core' || p.priority === 'normal' || p.priority === 'low'
@@ -1457,7 +1460,7 @@ async function handleTool(req: CallToolRequest) {
             ? `已局部修订 v${revisionNumber}`
             : `已修订 v${revisionNumber}`
           : '已归档';
-        const commitText = `✦ 第 #${turn.floor} 楼${actionVerb}（第 ${turn.arc} 段${branchTag}${badge ? ` · ${badge}` : ''}；请仅输出单个 \`✦\` 结束本轮，不要再输出任何正文、总结或道歉） [id:${turn.id}]`;
+        const commitText = `✦ 第 #${turn.floor} 楼${actionVerb}（第 ${turn.arc} 段${branchTag}${badge ? ` · ${badge}` : ''}；本轮已完成归档，若未自动结束请仅输出单个 \`✦\`） [id:${turn.id}]`;
 
         const turnForBar = initialAutoCgAsset
           ? { ...turn, cgAssets: [...(turn.cgAssets || []), initialAutoCgAsset] }

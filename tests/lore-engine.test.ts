@@ -734,7 +734,7 @@ describe('prompt-engine: tasteAnchors, constantRecords & buildPreInvocationTail'
     };
 
     const tail = buildPreInvocationTail({
-      campaign: makeCampaign({ loreScanDepth: 2, loreMaxRecursion: 2 }),
+      campaign: makeCampaign({ loreScanDepth: 2, loreMaxRecursion: 2, loreInjectionMode: 'auto' }),
       card,
       preset: null,
       worldbooks: [wb],

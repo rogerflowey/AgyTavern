@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { TavernStore } from '../shared/storage.js';
-import { listReferenceFiles } from '../shared/reference-reader.js';
+import { listReferenceDeepShelves, listReferenceFiles } from '../shared/reference-reader.js';
 import { readBranchClearanceFromVars } from '../shared/reference-gate.js';
 import {
   buildDirectorWorkspacePaths,
@@ -49,6 +49,8 @@ import {
 import {
   clearInflightStateWrite,
   clearRecentTurnCommit,
+  listActiveInflightStateWrites,
+  readRecentTurnCommit,
 } from '../shared/state-sync-barrier.js';
 import {
   drainPendingConversationTitleUpdates,
@@ -141,6 +143,22 @@ export async function runPreInvocation(
         ? latestUserInfo.stepIndex > existingConv.lastHandledUserStepIndex
         : !latestUserInfo.hasStepsAfter);
     if (!isNewQueuedUserTurn) {
+      // Post-commit zero-token termination: once `rp_commit_turn` has committed this user turn
+      // (and no parallel `state/` write barrier remains in flight), terminate the executor loop
+      // immediately instead of burning a full-context API round-trip just to emit a single `✦`.
+      if (payload.conversationId) {
+        const recentCommit = readRecentTurnCommit(store.dataDir, payload.conversationId);
+        if (
+          recentCommit &&
+          listActiveInflightStateWrites(
+            store.dataDir,
+            recentCommit.campaignId,
+            recentCommit.branchId,
+          ).length === 0
+        ) {
+          return { terminationBehavior: 'terminate' };
+        }
+      }
       return {};
     }
   }
@@ -862,9 +880,11 @@ export async function runPreInvocation(
             cardId: card?.id || campaign.cardId,
             presetId: preset?.id || campaign.presetId || store.getConfig().activePresetId,
           });
-    const referenceFiles = listReferenceFiles(path.join(store.dataDir, 'references'), {
+    const refsDirPath = path.join(store.dataDir, 'references');
+    const referenceFiles = listReferenceFiles(refsDirPath, {
       clearance: readBranchClearanceFromVars(campaignVars),
     });
+    const referenceDeepShelves = listReferenceDeepShelves(refsDirPath);
     try {
       ensureBranchStateWorkspace(store, campaign.id, branch.id, campaignVars);
       const oocExcerpts = extractOocExcerptsFromTranscript(
@@ -900,6 +920,7 @@ export async function runPreInvocation(
       campaignVars,
       tasteAnchors,
       referenceFiles,
+      referenceDeepShelves,
       outputMode: 'chat_inline',
       branch,
       checkpointStepIndex: cpStep,
@@ -1053,6 +1074,14 @@ export async function runPreInvocation(
   let effectiveMode = campaign.mode;
   let isSingleTurnOoc = false;
   let effectiveUserInput = effectiveInput;
+  let modeSwitchNotice: string | undefined;
+
+  const trailingExitOocMatch =
+    !oocMatch && !hasOocSlashChip && !theaterMatch && campaign.mode === 'chat'
+      ? effectiveRawCmdInput.match(
+          /^([\s\S]+?)\s+\/(?:ooc\s+(?:off|unlock|关闭|退出)|theater)\s*$/i,
+        )
+      : null;
 
   if (oocMatch) {
     const rest = (oocMatch[1] || '').trim();
@@ -1070,6 +1099,12 @@ export async function runPreInvocation(
     }
     effectiveMode = 'theater';
     effectiveUserInput = rest;
+  } else if (trailingExitOocMatch) {
+    campaign = store.saveCampaign({ ...campaign, mode: 'theater' });
+    effectiveMode = 'theater';
+    effectiveUserInput = trailingExitOocMatch[1].trim();
+    modeSwitchNotice =
+      '[模式已切换] 用户通过句尾 `/ooc off` 切回剧场模式并给出了本轮行动，请按剧场模式正式推进剧情。';
   }
 
   // Extension-registered slash commands (e.g. `/r`, `/roll` from built-in `dice` or custom extensions)
@@ -1201,18 +1236,37 @@ export async function runPreInvocation(
   const loreFilePaths = collectLoreEntryFilePaths(store, card, worldbooks);
 
   const isRehydrationTurn = rehydrationSteps.length > 0;
+  const isOocTurn = effectiveMode === 'chat' || isSingleTurnOoc;
+  // Mode-aware Lore context policy:
+  // - `rehydration`: scan only `lastUserInput` (never re-trigger compacted `arcTurns`); skip on attempt >= 3.
+  // - `ooc`: scan only `lastUserInput` (never scan prior theater prose) and force pointer-only hints
+  //   so passing OOC mentions never auto-expand encyclopedias or consume the arc Lore budget.
+  // - `theater`: scan `arcTurns` under campaign's configured injection mode (default: `pointer`).
+  const lorePolicy = isRehydrationTurn
+    ? {
+        recentTurns: [] as typeof arcTurns,
+        skipLoreScan: rehydrationAttempt >= 3,
+        forcePointerMode: false,
+      }
+    : isOocTurn
+      ? {
+          recentTurns: [] as typeof arcTurns,
+          skipLoreScan: false,
+          forcePointerMode: true,
+        }
+      : {
+          recentTurns: arcTurns,
+          skipLoreScan: false,
+          forcePointerMode: false,
+        };
+
   const tail = buildPreInvocationTail({
     campaign,
     card,
     preset,
     worldbooks,
     lastUserInput: effectiveUserInput,
-    // On the one-shot post-CHECKPOINT rehydration turn, `injectedLoreUids` was just reset
-    // to constant-only. Scanning pre-compact `arcTurns` here would re-trigger dozens of
-    // compacted worldbook entries in a single turn (bloating hook stdout by 100KB+ and
-    // re-inflating fresh context). Scan ONLY `lastUserInput` on this turn; skip lore scan
-    // completely on emergency retry fallback (attempt >= 3) to guarantee tiny hook stdout.
-    recentTurns: isRehydrationTurn ? [] : arcTurns,
+    recentTurns: lorePolicy.recentTurns,
     alreadyInjectedKeys: alreadyInjected,
     alreadyUsedLoreArcTokens: convState.injectedLoreTokens || 0,
     estimatedArcTokens: estimatedTokens,
@@ -1221,7 +1275,9 @@ export async function runPreInvocation(
     outputMode: 'chat_inline',
     effectiveMode,
     isSingleTurnOoc,
-    skipLoreScan: rehydrationAttempt >= 3,
+    ...(modeSwitchNotice ? { modeSwitchNotice } : {}),
+    skipLoreScan: lorePolicy.skipLoreScan,
+    forcePointerMode: lorePolicy.forcePointerMode,
     branchId: branch.id,
     suggestAmendHint:
       effectiveMode === 'theater' && arcTurns.length > 0 && (wasPrevOoc || mentionsRewrite),

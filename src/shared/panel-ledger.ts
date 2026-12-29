@@ -1,4 +1,4 @@
-import type { PanelPriority, PersistedPanelRecord } from './types.js';
+import type { PanelPriority, PersistedPanelRecord, StoryPanel } from './types.js';
 
 /** Internal `_`-prefixed branch var key storing persisted panel records synced from
  *  `branches/<branchId>/state/panels/*.md` (excluded from raw Campaign Vars JSON dump,
@@ -161,4 +161,36 @@ export function formatDirectorNotesForRehydration(
     ? `## 导演幕后手记（仅导演可见，未向玩家公开 · 位于 \`${opts.directorNotesFile}\`，无变化自动继承，有新打算时直接用 \`edit_file\` / \`write_file\` 更新）`
     : '## 导演幕后手记（仅导演可见，未向玩家公开 · 位于分支 `state/director-notes.md`，无变化自动继承）';
   return `${heading}\n${bounded}`;
+}
+
+/**
+ * Project a `StoryPanel` into compact LLM-readable plain text / Markdown
+ * (used by `history/floors/NNN.md` and `rp_recall_floors`).
+ * Prefers explicit `panel.textSummary`; falls back to stripping inline `<style>` / `<svg>`
+ * blocks so rich visual UI panels never flood model context on `read_file`.
+ */
+export function formatPanelForModelText(panel: Pick<StoryPanel, 'content' | 'textSummary'>): string {
+  const explicit = typeof panel.textSummary === 'string' ? panel.textSummary.trim() : '';
+  if (explicit) return explicit;
+  const raw = String(panel.content || '').trim();
+  if (!raw) return '';
+  if (!/<(?:svg|style)\b/i.test(raw)) {
+    return raw;
+  }
+  const stripped = raw
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, '\n[矢量图已省略]\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|summary)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+  return stripped || '[可视化面板内容已省略]';
 }

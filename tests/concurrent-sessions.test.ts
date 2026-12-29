@@ -73,8 +73,14 @@ describe('Concurrent multi-conversation isolation (zero cross-talk)', () => {
         ],
       });
 
-      const campA = store.createCampaign({ name: '雾港局 A', cardId: cardA.id });
-      const campB = store.createCampaign({ name: '学园局 B', cardId: cardB.id });
+      const campA = store.saveCampaign({
+        ...store.createCampaign({ name: '雾港局 A', cardId: cardA.id }),
+        loreInjectionMode: 'auto',
+      });
+      const campB = store.saveCampaign({
+        ...store.createCampaign({ name: '学园局 B', cardId: cardB.id }),
+        loreInjectionMode: 'auto',
+      });
       const convA = 'conv-concurrent-A';
       const convB = 'conv-concurrent-B';
       const tpA = path.join(tmpRoot, 'convA', 'transcript.jsonl');

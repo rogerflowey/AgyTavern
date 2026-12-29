@@ -6,6 +6,7 @@ import {
 } from './asset-codec.js';
 import {
   DIRECTOR_NOTES_VAR_KEY,
+  formatPanelForModelText,
   inferPanelPriority,
   MAX_DIRECTOR_NOTES_CHARS,
   PERSISTED_PANELS_VAR_KEY,
@@ -592,6 +593,9 @@ export function resolveWorkspaceStateForCommit(params: {
       ...(k ? { key: k } : {}),
       title: ep.title.trim(),
       content: ep.content.trim(),
+      ...(typeof ep.textSummary === 'string' && ep.textSummary.trim()
+        ? { textSummary: ep.textSummary.trim() }
+        : {}),
       collapsible: ep.collapsible !== false,
       defaultCollapsed: Boolean(ep.defaultCollapsed),
       ...(ep.priority ? { priority: ep.priority } : {}),
@@ -755,7 +759,7 @@ function formatProjectedFloorMarkdown(turn: StoryTurn, userName: string): string
     lines.push('', '## 本楼面板快照');
     for (const p of turn.panels) {
       const keyTag = p.key ? ` (\`${p.key}\`)` : '';
-      lines.push('', `### ${p.title}${keyTag}`, '', String(p.content || '').trim());
+      lines.push('', `### ${p.title}${keyTag}`, '', formatPanelForModelText(p));
     }
   }
 

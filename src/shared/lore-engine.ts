@@ -478,12 +478,22 @@ export function scanTriggeredLoreWithBudget(params: {
       : Infinity;
   const usedArc = Math.max(0, Math.floor(params.alreadyUsedArcTokens ?? 0));
 
+  const rankTier = (m: TriggeredLoreMatch): number =>
+    m.recursionDepth === 0 ? (m.directInputHit ? 0 : 1) : 1 + m.recursionDepth;
+
+  const prioritized = [...rawMatches].sort(
+    (a, b) =>
+      rankTier(a) - rankTier(b) ||
+      a.entry.order - b.entry.order ||
+      a.recursionDepth - b.recursionDepth,
+  );
+
   if (!Number.isFinite(turnCap) && !Number.isFinite(arcCap)) {
-    const totalTokens = rawMatches.reduce(
+    const totalTokens = prioritized.reduce(
       (sum, m) => sum + estimateTextTokens(`### ${m.entry.comment}\n${m.entry.content}`),
       0,
     );
-    return { admitted: rawMatches, deferred: [], admittedTokens: totalTokens };
+    return { admitted: prioritized, deferred: [], admittedTokens: totalTokens };
   }
 
   const remainingArc = Math.max(0, arcCap - usedArc);
@@ -494,20 +504,6 @@ export function scanTriggeredLoreWithBudget(params: {
     params.scanScope === 'focused' && Number.isFinite(turnCap)
       ? Math.min(effectiveCap, Math.max(1200, Math.floor(turnCap * 0.4)))
       : effectiveCap;
-
-  // Rank candidates by priority tier:
-  // tier 0: Pass 0 direct input hit
-  // tier 1: Pass 0 history hit
-  // tier 2+: Recursion depth
-  const rankTier = (m: TriggeredLoreMatch): number =>
-    m.recursionDepth === 0 ? (m.directInputHit ? 0 : 1) : 1 + m.recursionDepth;
-
-  const prioritized = [...rawMatches].sort(
-    (a, b) =>
-      rankTier(a) - rankTier(b) ||
-      a.entry.order - b.entry.order ||
-      a.recursionDepth - b.recursionDepth,
-  );
 
   const admitted: TriggeredLoreMatch[] = [];
   const deferred: LoreBudgetDeferredItem[] = [];
@@ -569,10 +565,10 @@ function isHandcraftedLoreTocEntry(item: AnnotatedLoreEntry): boolean {
   const mentionsIndex = /(目录|索引|导航|TOC|Index)/i.test(text);
   const bullets = text.split('\n').filter((l) => /^\s*[-*]\s+/.test(l));
   if (!mentionsTool || !mentionsIndex || bullets.length < 6) return false;
-  // External reference-file maps (e.g. listing `.md` rulebook volumes for `rp_read_reference`)
+  // External reference-file maps (e.g. listing `.md` rulebook/appendix paths under `references/`)
   // are NOT worldbook entry TOCs, even if their intro mentions `rp_search_lore`.
   const mdFileBullets = bullets.filter((l) => /\.(?:md|txt|json)\b/i.test(l)).length;
-  if (text.includes('rp_read_reference') && mdFileBullets >= Math.ceil(bullets.length * 0.5)) {
+  if (mdFileBullets >= Math.ceil(bullets.length * 0.5)) {
     return false;
   }
   return true;
@@ -605,10 +601,51 @@ export function hasHandcraftedLoreToc(constantEntries: AnnotatedLoreEntry[]): bo
   return getHandcraftedTocSourceGroups(constantEntries).size > 0;
 }
 
+function splitPathDirAndBase(filePath: string): { dir: string; base: string } {
+  const clean = String(filePath || '').replace(/[\\/]+$/, '');
+  const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
+  if (idx < 0) return { dir: '', base: clean };
+  return { dir: clean.slice(0, idx), base: clean.slice(idx + 1) };
+}
+
+function filenameCarriesTitle(fileName: string, comment: string): boolean {
+  const cleanComment = String(comment || '').trim();
+  if (!cleanComment) return true;
+  const stem = String(fileName || '')
+    .replace(/\.[^.]+$/, '')
+    .replace(/^\d+[_-]?/, '')
+    .trim();
+  if (stem.length < 2) return false;
+  const norm = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[\s_—–\-·•,，.。、:：;；!！?？()（）【】[\]《》「」『』“”"'/\\|]+/g, '');
+  const ns = norm(stem);
+  const nc = norm(cleanComment);
+  if (!ns || !nc) return false;
+  if (ns === nc) return true;
+  const prefixLen = Math.min(6, ns.length, nc.length);
+  if (
+    prefixLen >= 2 &&
+    (nc.includes(ns.slice(0, prefixLen)) || ns.includes(nc.slice(0, prefixLen)))
+  ) {
+    return true;
+  }
+  let hits = 0;
+  for (const ch of ns) {
+    if (nc.includes(ch)) hits += 1;
+  }
+  return hits / ns.length >= 0.55;
+}
+
 /**
  * Build a compact static Worldbook Table-of-Contents (TOC) for non-constant
  * enabled entries so the model always knows what lore exists and can fetch details via
- * `rp_search_lore` without paying constant-entry token overhead.
+ * direct `read_file` (when workspace file paths are provided) or `rp_search_lore`.
+ *
+ * When `filePathByKey` is provided, entries are grouped by their shared base directory
+ * so the long absolute prefix is declared ONCE per worldbook/card and each entry lists
+ * only its compact relative filename (appending the comment only for opaque filenames).
  */
 export function buildWorldbookToc(
   allEntries: AnnotatedLoreEntry[],
@@ -624,7 +661,7 @@ export function buildWorldbookToc(
   const excludedGroups = opts?.excludeSourceGroups ?? new Set<string>();
   const filePathByKey = opts?.filePathByKey;
   const hasFilePaths = Boolean(filePathByKey && filePathByKey.size > 0);
-  const maxChars = Math.max(400, opts?.maxChars ?? (hasFilePaths ? 6400 : 4200));
+  const maxChars = Math.max(400, opts?.maxChars ?? (hasFilePaths ? 12000 : 4200));
   const dynamicEntries = allEntries.filter(
     (item) =>
       item.entry.enabled &&
@@ -639,25 +676,99 @@ export function buildWorldbookToc(
   const header = [
     `## 世界书动态词条目录索引（Worldbook TOC · 共 ${dynamicEntries.length} 条可按需查阅）`,
     hasFilePaths
-      ? '> 涉及下列词条的具体设定且当前上下文未展开全文时，可直接并行 `read_file` 对应路径无截断精读（不确定词条名时再调 `rp_search_lore({ query })` 关键词定位）：'
+      ? '> 涉及下列词条的具体设定且当前上下文未展开全文时，将对应**基目录 + 文件名**拼成绝对路径直接并行 `read_file` 精读（不确定词条名时再调 `rp_search_lore({ query })` 或 `grep_search`）：'
       : '> 涉及下列词条的具体设定且当前上下文未展开全文时，鼓励落笔前调用 `rp_search_lore({ query })` 或 `rp_search_lore({ mode: "entry", entryKeys: [...] })` 查阅：',
   ].join('\n');
 
   const lines: string[] = [header];
   let used = header.length;
   let listed = 0;
+  const reserveFooter = 100;
+
+  if (hasFilePaths) {
+    interface TocGroup {
+      id: string;
+      source: string;
+      baseDir: string;
+      items: Array<{ item: AnnotatedLoreEntry; baseName?: string }>;
+    }
+    const groups: TocGroup[] = [];
+    const groupById = new Map<string, TocGroup>();
+
+    for (const item of dynamicEntries) {
+      const directPath = filePathByKey?.get(item.key);
+      if (directPath) {
+        const { dir, base } = splitPathDirAndBase(directPath);
+        const gid = `dir:${dir}`;
+        let group = groupById.get(gid);
+        if (!group) {
+          group = { id: gid, source: item.source, baseDir: dir, items: [] };
+          groupById.set(gid, group);
+          groups.push(group);
+        }
+        group.items.push({ item, baseName: base });
+      } else {
+        const gid = `src:${item.source}`;
+        let group = groupById.get(gid);
+        if (!group) {
+          group = { id: gid, source: item.source, baseDir: '', items: [] };
+          groupById.set(gid, group);
+          groups.push(group);
+        }
+        group.items.push({ item });
+      }
+    }
+
+    let truncated = false;
+    for (const group of groups) {
+      const groupHeading = group.baseDir
+        ? `### ${group.source}（${group.items.length} 条 · 基目录：\`${group.baseDir}\`）`
+        : `### ${group.source}（${group.items.length} 条）`;
+      let headingEmitted = false;
+
+      for (const { item, baseName } of group.items) {
+        const title = item.entry.comment || item.entry.uid;
+        const line = baseName
+          ? filenameCarriesTitle(baseName, title)
+            ? `- \`${baseName}\``
+            : `- \`${baseName}\` — ${title}`
+          : `- \`${item.key}\` **${title}**`;
+
+        const extraHeadingLen = headingEmitted ? 0 : groupHeading.length + 1;
+        if (used + extraHeadingLen + 1 + line.length + reserveFooter > maxChars && listed > 0) {
+          const remaining = dynamicEntries.length - listed;
+          lines.push(
+            `- _…其余 ${remaining} 条已省略，调用 \`rp_search_lore({ mode: "toc", offset: ${listed} })\` 或 \`grep_search\` 可继续定位。_`,
+          );
+          truncated = true;
+          break;
+        }
+        if (!headingEmitted) {
+          lines.push(groupHeading);
+          used += 1 + groupHeading.length;
+          headingEmitted = true;
+        }
+        lines.push(line);
+        used += 1 + line.length;
+        listed += 1;
+      }
+      if (truncated) break;
+    }
+
+    return {
+      text: lines.join('\n'),
+      listedCount: listed,
+      totalDynamicCount: dynamicEntries.length,
+    };
+  }
 
   for (const item of dynamicEntries) {
     const keysPreview = item.entry.keys.slice(0, 4).join('/');
     const estK = (estimateTextTokens(item.entry.content) / 1000).toFixed(1);
-    const directPath = filePathByKey?.get(item.key);
-    const line = directPath
-      ? `- **${item.entry.comment || item.entry.uid}**${keysPreview ? `（${keysPreview}）` : ''} [${estK}k tok] → \`${directPath}\``
-      : `- \`${item.key}\` **${item.entry.comment || item.entry.uid}**${
-          keysPreview ? `（${keysPreview}）` : ''
-        } [${estK}k tok]`;
+    const line = `- \`${item.key}\` **${item.entry.comment || item.entry.uid}**${
+      keysPreview ? `（${keysPreview}）` : ''
+    } [${estK}k tok]`;
 
-    const reserveFooter = 90;
     if (used + 1 + line.length + reserveFooter > maxChars && listed > 0) {
       const remaining = dynamicEntries.length - listed;
       lines.push(

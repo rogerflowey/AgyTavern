@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { TavernStore } from '../src/shared/storage.js';
-import { parseSlashRollArgs, rollDice } from '../src/shared/dice-engine.js';
+import { drawFromPool, parseSlashRollArgs, rollDice, type DiceDeckState } from '../src/shared/dice-engine.js';
 import {
   invokeExtensionAction,
   listAvailableExtensions,
@@ -100,6 +100,87 @@ describe('True-Random Dice Engine (Anko / COC 7e / D&D 5e)', () => {
     const ankoInline = parseSlashRollArgs('anko 去酒馆 | 去码头 | 原地休整');
     expect(ankoInline.isAnkoInlineTable).toBe(true);
     expect(ankoInline.request.options).toEqual(['去酒馆', '去码头', '原地休整']);
+  });
+
+  it('draws without replacement cleanly (stateless batch, exclude, full-cycle deck, partial reshuffle, and sliding window)', () => {
+    // 1. Stateless full permutation via sides / expr / range
+    const perm = drawFromPool({ sides: 6, count: 6 });
+    expect(perm.drawn.length).toBe(6);
+    expect(new Set(perm.drawn).size).toBe(6);
+    expect(perm.drawnNumbers?.slice().sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(perm.remainingCount).toBe(0);
+
+    const viaExpr = drawFromPool({ expr: '1d4', count: 3, exclude: [2] });
+    expect(viaExpr.drawnNumbers?.length).toBe(3);
+    expect(viaExpr.drawnNumbers).not.toContain(2);
+    expect(new Set(viaExpr.drawnNumbers).size).toBe(3);
+
+    const viaPool = drawFromPool({
+      pool: ['1 朴实直白', '2 热络外放', '3 散漫随口', '4 急促紧绷'],
+      count: 2,
+      exclude: [2, '4 急促紧绷'],
+    });
+    expect(new Set(viaPool.drawn)).toEqual(new Set(['1 朴实直白', '3 散漫随口']));
+
+    // 2. Persistent full-cycle deck: 6 single draws cover 1..6 with zero repeats; 7th reshuffles & avoids immediate repeat
+    let deckState: DiceDeckState | undefined;
+    const seenCycle1: string[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      const r = drawFromPool({ deck: 'tone', sides: 6, count: 1 }, deckState);
+      expect(r.reshuffled).toBe(false);
+      expect(r.remainingCount).toBe(5 - i);
+      seenCycle1.push(r.drawn[0]);
+      deckState = r.nextDeckState;
+    }
+    expect(new Set(seenCycle1).size).toBe(6);
+    const lastOfCycle1 = seenCycle1[5];
+
+    const firstOfCycle2 = drawFromPool({ deck: 'tone', sides: 6, count: 1 }, deckState);
+    expect(firstOfCycle2.reshuffled).toBe(true);
+    expect(firstOfCycle2.drawn[0]).not.toBe(lastOfCycle1);
+    expect(firstOfCycle2.remainingCount).toBe(5);
+    deckState = firstOfCycle2.nextDeckState;
+
+    // 3. Partial-cycle reshuffle: 5 cards left -> draw 3 (2 left) -> draw 3 (takes remaining 2 + 1 fresh, all 3 distinct!)
+    const midDraw = drawFromPool({ deck: 'tone', sides: 6, count: 3 }, deckState);
+    expect(midDraw.reshuffled).toBe(false);
+    expect(midDraw.remainingCount).toBe(2);
+    const remainingBeforeBridge = new Set(midDraw.remaining || []);
+    deckState = midDraw.nextDeckState;
+
+    const bridgeDraw = drawFromPool({ deck: 'tone', sides: 6, count: 3 }, deckState);
+    expect(bridgeDraw.reshuffled).toBe(true);
+    expect(bridgeDraw.drawn.length).toBe(3);
+    expect(new Set(bridgeDraw.drawn).size).toBe(3);
+    for (const rem of remainingBeforeBridge) {
+      expect(bridgeDraw.drawn).toContain(rem);
+    }
+    expect(bridgeDraw.remainingCount).toBe(5);
+
+    // 4. Sliding-window no-repeat deck: never repeats last 2 draws across 20 iterations
+    let winDeck: DiceDeckState | undefined;
+    const history: string[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      const r = drawFromPool({ deck: 'win', sides: 5, count: 1, window: 2 }, winDeck);
+      const val = r.drawn[0];
+      expect(history.slice(-2)).not.toContain(val);
+      history.push(val);
+      winDeck = r.nextDeckState;
+    }
+
+    // 5. Pool text is never stored verbatim inside deck state (only hashed sig + numeric indices)
+    const secretPoolDraw = drawFromPool({
+      deck: 'secret_table',
+      pool: ['机密真相A', '机密真相B', '机密真相C'],
+      count: 1,
+      silent: true,
+    });
+    expect(JSON.stringify(secretPoolDraw.nextDeckState)).not.toContain('机密真相');
+
+    // 6. Rejects impossible counts cleanly
+    expect(() => drawFromPool({ sides: 4, count: 5 })).toThrow();
+    expect(() => drawFromPool({ sides: 1 })).toThrow();
+    expect(() => drawFromPool({ expr: 'bad' })).toThrow();
   });
 });
 
@@ -635,6 +716,205 @@ export default {
       expect(rehydText).toContain('"gold": 250');
       expect(rehydText).not.toContain('_dice');
       expect(rehydText).not.toContain('recentRolls');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports dice.draw named decks, silent batch secrecy, deck persistence across roll/commit, and pure-prompt extensions', async () => {
+    const { tmpRoot, store } = createTempStore();
+    try {
+      // Create a zero-code pure-prompt extension (no entry / index.mjs)
+      const extDir = path.join(store.extensionsRootDir(), 'sandbox-dm');
+      fs.mkdirSync(extDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(extDir, 'extension.json'),
+        JSON.stringify(
+          {
+            id: 'sandbox-dm',
+            name: '沙盒战役暗骰城主规则书',
+            version: '1.0.0',
+            icon: '📜',
+            description: '纯 Prompt 城主暗骰规则书',
+            promptFile: 'prompt.md',
+            slashCommands: [],
+            actions: [],
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(extDir, 'prompt.md'),
+        '# 沙盒战役暗骰城主规则书\n使用 `dice.draw` 不放回抽取。',
+        'utf8',
+      );
+
+      // Zero errors AND zero warnings on pure-prompt extension validation
+      const issues = validateDataDirectory(store.dataDir);
+      expect(issues).toEqual([]);
+      expect(listAvailableExtensions(store).map((e) => e.id)).toContain('sandbox-dm');
+
+      const card = store.saveCard({
+        id: 'dm_card',
+        name: '沙盒测试卡',
+        description: '测试。',
+        personality: '',
+        scenario: '',
+        firstMessage: '开局。',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        importedAt: new Date().toISOString(),
+      });
+      const camp = store.createCampaign({
+        name: '沙盒暗骰局',
+        cardId: card.id,
+        activeExtensionIds: ['dice', 'sandbox-dm'],
+      });
+
+      const startOut = await runPreInvocation(
+        { conversationId: 'conv-sandbox-dm', invocationNum: 0, lastUserInput: '/rp-start' },
+        tmpRoot,
+      );
+      const startText = startOut.injectSteps!.map((s) => s.systemMessage.systemMessage).join('\n');
+      expect(startText).toContain('沙盒战役暗骰城主规则书');
+      expect(startText).toContain('dice.draw');
+
+      const branch = store.getActiveBranch(camp.id)!;
+
+      // Batch silent draw for 3 core NPC styles + 3 values (all strictly distinct, silent inherited)
+      const batchDraw = await invokeExtensionAction({
+        store,
+        campaign: camp,
+        branchId: branch.id,
+        card,
+        preset: null,
+        extensionId: 'dice',
+        actionName: 'draw',
+        args: {
+          silent: true,
+          draws: [
+            { deck: 'dm_ch_style', sides: 6, count: 3, reset: true, reason: '核心NPC画风' },
+            { deck: 'dm_ch_value', sides: 4, count: 3, reset: true, reason: '核心NPC价值观' },
+          ],
+        },
+      });
+      expect(batchDraw.isError).toBeUndefined();
+      const [styleRes, valueRes] = batchDraw.data as Array<{ drawn: string[]; remainingCount: number }>;
+      expect(new Set(styleRes.drawn).size).toBe(3);
+      expect(styleRes.remainingCount).toBe(3);
+      expect(new Set(valueRes.drawn).size).toBe(3);
+      expect(valueRes.remainingCount).toBe(1);
+
+      // Outer silent: true on batch dice.roll ALSO stays completely silent & preserves decks!
+      const silentBatchRoll = await invokeExtensionAction({
+        store,
+        campaign: camp,
+        branchId: branch.id,
+        card,
+        preset: null,
+        extensionId: 'dice',
+        actionName: 'roll',
+        args: {
+          silent: true,
+          rolls: [
+            { expr: '1d3', reason: '表A' },
+            { expr: '1d3', reason: '表B' },
+          ],
+        },
+      });
+      expect(silentBatchRoll.isError).toBeUndefined();
+
+      // Commit turn: NO ext_dice_rolls panel leaks to TurnBar, AND decks survive commit!
+      const post1 = await runPostCommitProcessor({
+        store,
+        campaign: camp,
+        branchId: branch.id,
+        card,
+        preset: null,
+        draft: {
+          mode: 'theater',
+          userMessage: '开章',
+          game: '雨夜的港口静悄悄。',
+          options: [],
+          comment: '',
+          tags: {},
+          panels: [],
+        },
+      });
+      expect(post1.draft.panels.find((p) => p.key === 'ext_dice_rolls')).toBeUndefined();
+
+      // Subsequent draw from same deck continues without replacement!
+      const nextStyle = await invokeExtensionAction({
+        store,
+        campaign: camp,
+        branchId: branch.id,
+        card,
+        preset: null,
+        extensionId: 'dice',
+        actionName: 'draw',
+        args: { deck: 'dm_ch_style', sides: 6, count: 1, silent: true },
+      });
+      const nextStyleData = nextStyle.data as { drawn: string[]; remainingCount: number };
+      expect(styleRes.drawn).not.toContain(nextStyleData.drawn[0]);
+      expect(nextStyleData.remainingCount).toBe(2);
+
+      // Reset-only call clears that deck cleanly
+      const resetRes = await invokeExtensionAction({
+        store,
+        campaign: camp,
+        branchId: branch.id,
+        card,
+        preset: null,
+        extensionId: 'dice',
+        actionName: 'draw',
+        args: { deck: 'dm_ch_style', reset: true, count: 0, silent: true },
+      });
+      expect(resetRes.isError).toBeUndefined();
+      expect(resetRes.text).toContain('已重置牌堆');
+      const diceVars = store.getCampaignVars(camp.id, branch.id)._dice as {
+        decks?: Record<string, DiceDeckState>;
+      };
+      expect(diceVars.decks?.dm_ch_style).toBeUndefined();
+      expect(diceVars.decks?.dm_ch_value).toBeDefined();
+
+      // Non-silent draw appears in TurnBar dice panel as expected
+      const publicDraw = await invokeExtensionAction({
+        store,
+        campaign: camp,
+        branchId: branch.id,
+        card,
+        preset: null,
+        extensionId: 'dice',
+        actionName: 'draw',
+        args: { pool: ['红桃A', '黑桃K', '方块Q'], count: 1, reason: '公开抽牌' },
+      });
+      expect(publicDraw.isError).toBeUndefined();
+      const post2 = await runPostCommitProcessor({
+        store,
+        campaign: camp,
+        branchId: branch.id,
+        card,
+        preset: null,
+        draft: {
+          mode: 'theater',
+          userMessage: '抽牌',
+          game: '发牌员翻开底牌。',
+          options: [],
+          comment: '',
+          tags: {},
+          panels: [],
+        },
+      });
+      const dicePanel = post2.draft.panels.find((p) => p.key === 'ext_dice_rolls');
+      expect(dicePanel).toBeDefined();
+      expect(dicePanel!.content).toContain('公开抽牌');
+      expect(dicePanel!.content).not.toContain('核心NPC画风');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

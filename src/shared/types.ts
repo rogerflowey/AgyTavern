@@ -299,6 +299,8 @@ export interface StoryPanel {
   key?: string;
   title: string;
   content: string;
+  /** Optional plain-text/Markdown summary used for LLM-readable history projection & recall (avoids dumping raw HTML/SVG into floors/NNN.md) */
+  textSummary?: string;
   collapsible?: boolean;
   defaultCollapsed?: boolean;
   /** Rehydration truncation priority: 'core' ledgers are protected first during post-compact rehydration */
@@ -459,6 +461,8 @@ export interface ExtensionActionSpec {
   description: string;
   /** Compact argument hint for AI & UI display */
   parameters?: string;
+  /** Optional top-level argument aliases normalized automatically before invoking the action (e.g. { tokenUpdates: 'upsertTokens' }) */
+  argAliases?: Record<string, string>;
 }
 
 export interface AgyExtensionManifest {

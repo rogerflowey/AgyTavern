@@ -369,6 +369,28 @@ export function evaluateDirectorFileAccess(params: {
       readBranchClearanceFromVars(store.getCampaignVars(campaign.id, branch.id));
 
     if (call.kind === 'search') {
+      let isTargetFile = false;
+      try {
+        isTargetFile = fs.existsSync(realTarget) && fs.statSync(realTarget).isFile();
+      } catch {
+        isTargetFile = false;
+      }
+      if (isTargetFile) {
+        const gateEval = evaluateReferenceGate({
+          refsDir: realRefsDir,
+          targetPath: realTarget,
+          clearance: effectiveClearance,
+        });
+        if (!gateEval.allowed) {
+          return {
+            decision: 'deny',
+            reason: gateEval.reason,
+            resolvedPath: realTarget,
+            gateEvaluation: gateEval,
+          };
+        }
+        return { decision: 'allow', resolvedPath: realTarget, gateEvaluation: gateEval };
+      }
       const lockedCheck = hasLockedContentUnderDirectory({
         refsDir: realRefsDir,
         targetDir: realTarget,
