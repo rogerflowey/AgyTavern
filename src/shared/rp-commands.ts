@@ -4,7 +4,12 @@ import type { TavernStore } from './storage.js';
 import type { CampaignBranch, CampaignMeta, CharacterCardData, PresetProfile } from './types.js';
 import type { HookInjectStep } from './session-binder.js';
 import { preBindConversationToCampaign } from './session-binder.js';
-import { getBranchAncestryTurns, formatBranchLabel } from './branch-engine.js';
+import {
+  formatBranchLabel,
+  getBranchAncestryTurns,
+  parseTranscriptHeaderMeta,
+  registerForkBranchFromParent,
+} from './branch-engine.js';
 import { listAvailableExtensions } from './extensions.js';
 import { substituteBasicMacros, estimateArcContextTokens } from './prompt-engine.js';
 import { parseFloorCoordString, recallFloorsHybrid } from './recall.js';
@@ -36,6 +41,7 @@ export const RP_SUBCOMMANDS = new Set([
   'cards',
   'list',
   'new',
+  'fork',
   'title',
   'rename',
   'status',
@@ -176,6 +182,7 @@ export function formatRpHelpMarkdown(): string {
     '- `/rp` — 对齐侧边栏；空白对话同步会话并提示快捷命令',
     '- `/rp cards` — 查看全部角色卡列表',
     '- `/rp new <编号或卡名> [ooc] [开场白序号]` — 在当前空白对话选卡开新局（例：`/rp new 1`、`/rp new 1 ooc`）',
+    '- `/rp fork [剧目编号或ID]` — 在离线/无侧栏环境下，手动将当前已分叉对话显式接管为新分支',
     '- `/rp greeting [序号]` — 查看或切换开场白（开演前有效）',
     '- `/sessions` / `/sessions all` — 列出分支并生成 `conversation://` 跳转链接',
     '',
@@ -268,6 +275,85 @@ export function executeRpSubcommand(
   // 1. /rp help
   if (sub === 'help' || sub === '?') {
     return { handled: true, userMarkdown: formatRpHelpMarkdown() };
+  }
+
+  // 2b. /rp fork [campaignIdOrIndex] — explicit manual fork takeover for offline/no-sidecar chats
+  if (sub === 'fork') {
+    const convId = (ctx.conversationId || '').trim();
+    if (!convId) {
+      return {
+        handled: true,
+        userMarkdown: '⚠️ 无法获取当前对话 ID，请在有效的 Antigravity 对话中执行 `/rp fork`。',
+      };
+    }
+    if (camp && branch) {
+      return {
+        handled: true,
+        userMarkdown: `ℹ️ 当前对话已绑定至剧目 **${camp.name}**（${formatBranchLabel(branch.label, branch.arcNumber, camp.arcNumber > 1 || branch.arcNumber > 1)}），无需重复接管。`,
+      };
+    }
+    const allCamps = store.listCampaigns();
+    if (allCamps.length === 0) {
+      return {
+        handled: true,
+        userMarkdown: '⚠️ 当前工作区尚无任何剧目，请先用 `/rp new <角色卡>` 开局。',
+      };
+    }
+    let targetCamp: CampaignMeta | null = null;
+    let targetBranch: CampaignBranch | null = null;
+    if (rest) {
+      const idx = /^\d+$/.test(rest) ? Number(rest) - 1 : -1;
+      targetCamp =
+        (idx >= 0 && idx < allCamps.length ? allCamps[idx] : null) ||
+        allCamps.find((c) => c.id === rest) ||
+        allCamps.find((c) => c.name === rest) ||
+        allCamps.find((c) => c.name.toLowerCase().includes(rest.toLowerCase())) ||
+        null;
+    } else if (ctx.transcriptPath) {
+      const header = parseTranscriptHeaderMeta(ctx.transcriptPath);
+      if (header) {
+        targetCamp =
+          (header.campaignId ? allCamps.find((c) => c.id === header.campaignId) : null) ||
+          allCamps.find((c) => c.name === header.campaignName) ||
+          null;
+        if (targetCamp && header.branchId) {
+          targetBranch = store.getBranch(targetCamp.id, header.branchId);
+        }
+      }
+    }
+    if (!targetCamp) {
+      const list = allCamps
+        .slice(0, 12)
+        .map((c, i) => `${i + 1}. **${c.name}**（\`${c.id}\`）`)
+        .join('\n');
+      return {
+        handled: true,
+        userMarkdown: `请指定要接管为新分支的目标剧目（例：\`/rp fork 1\`）：\n\n${list}`,
+      };
+    }
+    const parentBranch = targetBranch || store.getActiveBranch(targetCamp.id);
+    if (!parentBranch) {
+      return {
+        handled: true,
+        userMarkdown: `⚠️ 剧目 **${targetCamp.name}** 尚无可用父分支节点。`,
+      };
+    }
+    const { branch: forkedBranch } = registerForkBranchFromParent({
+      store,
+      campaign: targetCamp,
+      parentBranch,
+      conversationId: convId,
+      transcriptPath: ctx.transcriptPath,
+    });
+    enqueueConversationTitleUpdate(
+      store,
+      convId,
+      formatCampaignConversationTitle(targetCamp, forkedBranch),
+    );
+    return {
+      handled: true,
+      userMarkdown: `🌿 **已显式接管为新分支** — 剧目：**${targetCamp.name}**（${formatBranchLabel(forkedBranch.label, forkedBranch.arcNumber, targetCamp.arcNumber > 1 || forkedBranch.arcNumber > 1)}，独立保存本分支楼层、变量与状态）。`,
+    };
   }
 
   // 2. /rp cards | list

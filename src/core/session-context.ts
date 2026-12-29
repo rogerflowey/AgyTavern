@@ -1,8 +1,8 @@
 import type { TavernStore } from '../shared/storage.js';
 import type { CampaignBranch, CampaignMeta, HookRuntimeState } from '../shared/types.js';
 import {
+  resolveConversationBranchByHostParent,
   resolveOrRegisterConversationBranch,
-  syncDiscoveredBranchesFromBrain,
 } from '../shared/branch-engine.js';
 import {
   inspectTranscriptForStartEligibility,
@@ -15,6 +15,9 @@ export type UiSessionContext =
       host: 'agy-sidecar';
       conversationId?: string;
       parentConversationId?: string;
+      rootConversationId?: string;
+      /** True when host metadata API was queried (so an absent parentConversationId proves a top-level chat) */
+      hostParentChecked?: boolean;
     }
   | {
       host: 'global';
@@ -47,6 +50,8 @@ export function resolveAgySidecarConversation(
   hookState: HookRuntimeState,
   opts?: {
     parentConversationId?: string;
+    rootConversationId?: string;
+    hostParentChecked?: boolean;
     brainRootOverride?: string;
   },
 ): ResolvedAgyConversation | null {
@@ -71,45 +76,43 @@ export function resolveAgySidecarConversation(
 
   const convTurnCtx = store.getConversationTurnContext(convId);
 
+  // 1. Direct lookup on already-registered branches (O(1) semantics, no disk transcript scan)
   let resolved = resolveOrRegisterConversationBranch({
     store,
     conversationId: convId,
     transcriptPath: convTurnCtx?.transcriptPath,
     hookState,
     allowFallback: false,
+    allowAutoRegister: false,
     brainRootOverride: opts?.brainRootOverride,
   });
 
-  // If Antigravity metadata tells us this conversation was forked from a parent that belongs
-  // to a campaign, run a targeted brain sync for that campaign so fresh forks register even
-  // before Turn 1 is sent.
-  if (!resolved && opts?.parentConversationId) {
-    const parentId = opts.parentConversationId.trim();
-    if (parentId) {
-      const parentBound = resolveOrRegisterConversationBranch({
-        store,
-        conversationId: parentId,
-        hookState,
-        allowFallback: false,
-        brainRootOverride: opts?.brainRootOverride,
-      });
-      if (parentBound) {
-        syncDiscoveredBranchesFromBrain(
-          store,
-          parentBound.campaign,
-          hookState,
-          opts?.brainRootOverride,
-        );
-        resolved = resolveOrRegisterConversationBranch({
-          store,
-          conversationId: convId,
-          transcriptPath: convTurnCtx?.transcriptPath,
-          hookState,
-          allowFallback: false,
-          brainRootOverride: opts?.brainRootOverride,
-        });
-      }
-    }
+  // 2. Host-authenticated parentConversationId / rootConversationId edge:
+  //    directly register a confirmed Fork under its parent branch WITHOUT scanning `brain/*`!
+  if (!resolved && (opts?.parentConversationId || opts?.rootConversationId)) {
+    resolved = resolveConversationBranchByHostParent({
+      store,
+      conversationId: convId,
+      transcriptPath: convTurnCtx?.transcriptPath,
+      parentConversationId: opts.parentConversationId,
+      rootConversationId: opts.rootConversationId,
+      hookState,
+    });
+  }
+
+  // 3. Offline fallback (ONLY when host metadata API was unavailable):
+  //    If `hostParentChecked` is true and no parent matched, this conversation is provably
+  //    NOT a fork of any RP branch — never scan transcripts!
+  if (!resolved && !opts?.hostParentChecked) {
+    resolved = resolveOrRegisterConversationBranch({
+      store,
+      conversationId: convId,
+      transcriptPath: convTurnCtx?.transcriptPath,
+      hookState,
+      allowFallback: false,
+      allowAutoRegister: true,
+      brainRootOverride: opts?.brainRootOverride,
+    });
   }
 
   // Also check hook-state directly in case a campaign was pre-bound before branch lookup

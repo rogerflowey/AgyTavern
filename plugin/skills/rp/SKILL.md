@@ -5,7 +5,10 @@ description: "唤起 AgyTavern 侧边栏，或在网页端/CLI 直接通过 `/rp
 
 # AgyTavern 快捷入口（`/rp`）
 
-所有 `/rp` 命令均由 `PreInvocation` 钩子在本地直接执行（不调用模型），桌面端、网页端（`antigravity.google.com`）与 CLI 均可用：
+> **重要隔离说明**：AgyTavern 叙事导演生命周期钩子仅挂载在 **`rp-director`** 专属 Agent 上，不会作用于普通对话、监控对话或 `rp-studio-editor`。
+> 如果你看到了本技能说明，意味着当前对话**不是 `rp-director`**：**请勿在普通对话中直接开始跑团或调用 `rp_commit_turn`**，只需简短提示用户“请新建空白对话并将 Agent 切换为 **`rp-director`** 后再发送 `/rp` 开局（或点击侧边栏打开 AgyTavern）”。
+
+在 **`rp-director`** 对话中，所有 `/rp` 命令均由 `PreInvocation` 钩子在本地直接执行（不消耗模型）：
 
 - **`/rp`**：桌面端返回侧栏按钮 `[AgyTavern](sidecar://agy-tavern/reader/)`；空白对话下同步当前会话并附带网页端开局命令提示。
 - **`/rp cards`** / **`/rp new <编号或卡名> [ooc] [开场白序号]`**：查看角色卡并在空白对话直接选卡开新局（带 `ooc` 先进入筹备模式）。

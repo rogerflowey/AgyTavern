@@ -7,6 +7,8 @@ excludeDefaultComponents: true
 commandExecutionPolicy: off
 inheritMcp: true
 inheritCustomizations: true
+hooks:
+  - ../director/hooks.json
 tools:
   - read_file
   - grep_search

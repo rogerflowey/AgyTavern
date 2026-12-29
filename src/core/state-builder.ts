@@ -340,6 +340,8 @@ export function computeQuickStateVersion(
     const hookState = store.getHookState();
     const bound = resolveAgySidecarConversation(store, sidecarConvId, hookState, {
       parentConversationId: sessionCtx.parentConversationId,
+      rootConversationId: sessionCtx.rootConversationId,
+      hostParentChecked: sessionCtx.hostParentChecked,
       brainRootOverride: rt.brainRootDir,
     });
     if (bound?.campaign) {
@@ -365,8 +367,8 @@ export function computeQuickStateVersion(
     resolvedBranchId,
     statSigSafe(path.join(dataDir, 'config.json')),
     statSigSafe(path.join(dataDir, 'runtime', 'cg-secrets.json')),
-    statSigSafe(path.join(dataDir, 'hook-state.json')),
-    statSigSafe(path.join(dataDir, 'active-turn.json')),
+    statSigSafe(path.join(dataDir, 'runtime', 'conversations')),
+    statSigSafe(path.join(dataDir, 'runtime', 'active-turn.json')),
     statSigSafe(path.join(dataDir, 'taste-anchors.md')),
     String(getAssetTreeMtimeSig(path.join(dataDir, 'cards'))),
     String(getAssetTreeMtimeSig(path.join(dataDir, 'worldbooks'))),
@@ -385,15 +387,17 @@ export function computeQuickStateVersion(
     String(Math.floor(Date.now() / 60_000)),
   ];
 
-  // For unbound AGY Sidecar conversations, track transcript changes (e.g. first message / fork flush)
+  // For AGY Sidecar conversations, track transcript & per-conversation runtime changes
   if (sidecarConvId) {
     const convTp = resolveTranscriptPath(undefined, sidecarConvId);
     if (convTp) {
       parts.push(statSigSafe(convTp));
       parts.push(statSigSafe(path.join(path.dirname(convTp), 'transcript_full.jsonl')));
     }
-    const convCtxFp = path.join(dataDir, 'runtime', 'conv-ctx', `${sidecarConvId}.json`);
-    parts.push(statSigSafe(convCtxFp));
+    const convTurnFp = path.join(dataDir, 'runtime', 'conv-turns', `${sidecarConvId}.json`);
+    const convStateFp = path.join(dataDir, 'runtime', 'conversations', `${sidecarConvId}.json`);
+    parts.push(statSigSafe(convTurnFp));
+    parts.push(statSigSafe(convStateFp));
   }
 
   if (campDir && camp) {
@@ -428,6 +432,8 @@ export function getBindableForegroundConversation(
     if (!convId) return null;
     const resolved = resolveAgySidecarConversation(store, convId, store.getHookState(), {
       parentConversationId: sessionCtx.parentConversationId,
+      rootConversationId: sessionCtx.rootConversationId,
+      hostParentChecked: sessionCtx.hostParentChecked,
       brainRootOverride: rt.brainRootDir,
     });
     if (!resolved || !resolved.bindable) return null;
@@ -506,7 +512,11 @@ export function resolveCampaignAndBranchForApp(
       store,
       sessionCtx.conversationId,
       store.getHookState(),
-      { parentConversationId: sessionCtx.parentConversationId },
+      {
+        parentConversationId: sessionCtx.parentConversationId,
+        rootConversationId: sessionCtx.rootConversationId,
+        hostParentChecked: sessionCtx.hostParentChecked,
+      },
     );
     if (resolved?.campaign) {
       return {
@@ -575,6 +585,8 @@ export function buildStatePayload(
   const resolvedAgy = isAgySidecar
     ? resolveAgySidecarConversation(store, sessionCtx.conversationId, hookState, {
         parentConversationId: sessionCtx.parentConversationId,
+        rootConversationId: sessionCtx.rootConversationId,
+        hostParentChecked: sessionCtx.hostParentChecked,
         brainRootOverride: rt.brainRootDir,
       })
     : null;

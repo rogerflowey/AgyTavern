@@ -21,6 +21,133 @@ export const SESSION_START_MARKER_PREFIX = '[AgyTavern · 当前剧目：';
 export const CHECKPOINT_REHYDRATION_MARKER = '[AgyTavern · 原生压缩后自动重注]';
 export const STANDBY_WAKEUP_MARKER = '✦ AgyTavern 待命中';
 
+export interface TranscriptHeaderMeta {
+  campaignName: string;
+  arcNumber: number;
+  campaignId?: string;
+  branchId?: string;
+}
+
+const TRANSCRIPT_HEADER_SCAN_MAX_BYTES = 256 * 1024;
+
+/**
+ * Strip Antigravity's outer `<SYSTEM_MESSAGE>` envelope and hook-attribution prefix from a
+ * transcript `SYSTEM_MESSAGE.content` string so callers inspect only the genuine hook payload
+ * rather than matching quoted banners inside tool outputs, user messages, or subagent notices.
+ */
+export function unwrapHookSystemMessageContent(raw: string): string {
+  let text = String(raw || '').trimStart();
+  const envelopeMatch = text.match(
+    /^(?:The following is a <SYSTEM_MESSAGE>[\s\S]{0,400}?\r?\n\s*)?<SYSTEM_MESSAGE>\s*\r?\n([\s\S]*?)(?:\r?\n<\/SYSTEM_MESSAGE>\s*$|$)/i,
+  );
+  if (envelopeMatch) {
+    text = envelopeMatch[1].trimStart();
+  }
+  text = text.replace(
+    /^The following system message was injected by [^\n]{1,120}hook[^:\n]*:\s*\r?\n?/i,
+    '',
+  );
+  return text.trimStart();
+}
+
+export function isSessionStartSystemMessageContent(raw: string): boolean {
+  return unwrapHookSystemMessageContent(raw).startsWith(SESSION_START_MARKER_PREFIX);
+}
+
+export function parseSessionStartBannerFromSystemMessage(
+  rawContent: string,
+): TranscriptHeaderMeta | null {
+  const payload = unwrapHookSystemMessageContent(rawContent);
+  if (!payload.startsWith(SESSION_START_MARKER_PREFIX)) return null;
+  const endIdx = payload.indexOf(']');
+  const banner = payload.slice(0, endIdx === -1 ? 300 : endIdx + 1);
+
+  const mainMatch = banner.match(
+    /^\[AgyTavern\s*·\s*当前剧目：([^|\]]+?)\s*\|\s*第\s*(\d+)\s*[段幕]/,
+  );
+  if (!mainMatch) return null;
+  const campaignName = mainMatch[1].trim();
+  const arcNumber = Number(mainMatch[2]);
+  const idMatch = banner.match(/\|\s*id:([\p{L}\p{N}_-]+)/u);
+  const brMatch = banner.match(/\|\s*分支:([a-zA-Z0-9_-]+)/);
+
+  return {
+    campaignName,
+    arcNumber,
+    ...(idMatch ? { campaignId: idMatch[1] } : {}),
+    ...(brMatch ? { branchId: brMatch[1] } : {}),
+  };
+}
+
+/**
+ * Parse the SessionStart / PreInvocation banner strictly from active `SYSTEM_MESSAGE` JSONL
+ * records in an Antigravity transcript (`transcript.jsonl` / `transcript_full.jsonl`).
+ *
+ * Security invariant: NEVER matches raw substring occurrences inside `GENERIC` tool outputs,
+ * `USER_INPUT`, `PLANNER_RESPONSE`, or non-hook `SYSTEM_MESSAGE` bodies — preventing normal
+ * monitoring/coding conversations that inspect RP transcripts from being hijacked as forks.
+ */
+export function parseTranscriptHeaderMeta(transcriptFile: string): TranscriptHeaderMeta | null {
+  try {
+    const stat = fs.statSync(transcriptFile);
+    if (!stat.isFile() || stat.size === 0) return null;
+    const readLen = Math.min(stat.size, TRANSCRIPT_HEADER_SCAN_MAX_BYTES);
+    const fd = fs.openSync(transcriptFile, 'r');
+    const buf = Buffer.allocUnsafe(readLen);
+    let bytesRead = 0;
+    try {
+      while (bytesRead < readLen) {
+        const n = fs.readSync(fd, buf, bytesRead, readLen - bytesRead, bytesRead);
+        if (n <= 0) break;
+        bytesRead += n;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    let head = buf.subarray(0, bytesRead).toString('utf8');
+    if (bytesRead < stat.size) {
+      const lastNl = head.lastIndexOf('\n');
+      if (lastNl === -1) return null;
+      head = head.slice(0, lastNl);
+    }
+
+    // Reconstruct active trajectory over the prefix so rewound Turn 0/1 injections are ignored
+    const activeSteps: Array<Record<string, unknown>> = [];
+    for (const line of head.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let obj: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+        obj = parsed as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (typeof obj.step_index === 'number') {
+        while (
+          activeSteps.length > 0 &&
+          typeof activeSteps[activeSteps.length - 1].step_index === 'number' &&
+          (activeSteps[activeSteps.length - 1].step_index as number) >= obj.step_index
+        ) {
+          activeSteps.pop();
+        }
+      }
+      activeSteps.push(obj);
+    }
+
+    for (const step of activeSteps) {
+      if (step.type !== 'SYSTEM_MESSAGE' || typeof step.content !== 'string') continue;
+      const meta = parseSessionStartBannerFromSystemMessage(step.content);
+      if (meta) return meta;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export interface TranscriptOocExcerpt {
   index: number;
   userMessage: string;
@@ -108,34 +235,55 @@ export function resolveTranscriptPath(
     return transcriptPath;
   }
   if (conversationId && /^[a-zA-Z0-9_-]{8,80}$/.test(conversationId)) {
-    const candidate = path.join(
-      os.homedir(),
-      '.gemini',
-      'antigravity',
-      'brain',
-      conversationId,
-      '.system_generated',
-      'logs',
-      'transcript.jsonl',
-    );
-    if (fs.existsSync(candidate)) return candidate;
+    const home = os.homedir();
+    for (const productDir of ['antigravity', 'antigravity-cli', 'antigravity-ide']) {
+      const candidate = path.join(
+        home,
+        '.gemini',
+        productDir,
+        'brain',
+        conversationId,
+        '.system_generated',
+        'logs',
+        'transcript.jsonl',
+      );
+      if (fs.existsSync(candidate)) return candidate;
+    }
   }
   return null;
 }
 
 const TURN_ID_RE = /\[id:(turn_[a-zA-Z0-9_-]+)\]/;
-const LEGACY_FLOOR_RE = /✦\s*第\s*#(\d+)\s*楼已(?:落笔至侧边栏|归档|局部修订|修订)/;
+const COMMIT_RECEIPT_START_RE =
+  /^✦\s*第\s*#(\d+)\s*楼已(?:落笔至侧边栏|归档|局部修订|修订)/;
 
+function stripHostToolTimestampHeader(text: string): string {
+  return String(text || '')
+    .replace(/^(?:(?:Created At|Completed At):\s*[^\r\n]+\r?\n)+/i, '')
+    .trim();
+}
+
+/**
+ * Parse an `rp_commit_turn` receipt strictly from a `GENERIC` tool result body.
+ * Requires the body (after optional host `Created At` / `Completed At` header lines)
+ * to start directly with `✦ 第 #N 楼已...` on a single receipt line so arbitrary
+ * `read_file` / `grep_search` outputs quoting `[id:turn_xxx]` can NEVER spoof a commit.
+ */
 export function parseCommittedRefFromText(
   text: string,
   stepIndex: number,
 ): CommittedTurnRef | null {
-  const idMatch = text.match(TURN_ID_RE);
-  const floorMatch = text.match(LEGACY_FLOOR_RE);
-  if (!idMatch && !floorMatch) return null;
+  const body = stripHostToolTimestampHeader(text);
+  if (!body) return null;
+  const firstLine = body.split(/\r?\n/, 1)[0].trim();
+  const floorMatch = firstLine.match(COMMIT_RECEIPT_START_RE);
+  if (!floorMatch) return null;
+  // Receipt is a concise single-line tool return (never a multi-line file dump)
+  if (body.length > firstLine.length + 120) return null;
+  const idMatch = firstLine.match(TURN_ID_RE);
   return {
     ...(idMatch ? { turnId: idMatch[1] } : {}),
-    ...(floorMatch ? { floor: Number(floorMatch[1]) } : {}),
+    floor: Number(floorMatch[1]),
     stepIndex,
   };
 }
@@ -170,7 +318,7 @@ export function readTranscriptTelemetry(
         if (
           obj.type === 'SYSTEM_MESSAGE' &&
           typeof obj.content === 'string' &&
-          obj.content.includes(SESSION_START_MARKER_PREFIX)
+          isSessionStartSystemMessageContent(obj.content)
         ) {
           everHadSessionStart = true;
         }
@@ -224,10 +372,11 @@ export function readTranscriptTelemetry(
           if (out > 0) lastCheckpointOutputTokens = out;
         }
       } else if (obj.type === 'SYSTEM_MESSAGE' && typeof obj.content === 'string') {
-        if (obj.content.includes(SESSION_START_MARKER_PREFIX)) {
+        const unwrapped = unwrapHookSystemMessageContent(obj.content);
+        if (unwrapped.startsWith(SESSION_START_MARKER_PREFIX)) {
           hasActiveSessionStart = true;
         }
-        if (obj.content.includes(CHECKPOINT_REHYDRATION_MARKER)) {
+        if (unwrapped.startsWith(CHECKPOINT_REHYDRATION_MARKER)) {
           lastRehydrationStepIndex = stepIdx;
         }
       } else if (obj.type === 'PLANNER_RESPONSE') {
@@ -244,7 +393,11 @@ export function readTranscriptTelemetry(
             model = obj.model;
           }
         }
-      } else if (obj.type === 'GENERIC' && typeof obj.content === 'string') {
+      } else if (
+        obj.type === 'GENERIC' &&
+        typeof obj.content === 'string' &&
+        !isErroredPlannerResponseStep(obj)
+      ) {
         const ref = parseCommittedRefFromText(obj.content, stepIdx);
         if (ref) committedRefs.push(ref);
       }
@@ -301,29 +454,20 @@ export function readTranscriptTelemetry(
   }
 }
 
-function parseCampaignArcFromTranscriptHead(
+function matchTranscriptCampaignArc(
   transcriptFile: string,
-  campaignName: string,
+  campaign: Pick<CampaignMeta, 'id' | 'name'>,
 ): number | null {
-  try {
-    const fd = fs.openSync(transcriptFile, 'r');
-    const buf = Buffer.alloc(32768);
-    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-    fs.closeSync(fd);
-    const head = buf.subarray(0, bytesRead).toString('utf8');
-    const marker = `[AgyTavern · 当前剧目：${campaignName} | 第 `;
-    const pos = head.indexOf(marker);
-    if (pos === -1) return null;
-    const tail = head.slice(pos + marker.length, pos + marker.length + 24);
-    const m = tail.match(/^(\d+)\s*[段幕]/);
-    return m ? Number(m[1]) : null;
-  } catch {
-    return null;
-  }
+  const meta = parseTranscriptHeaderMeta(transcriptFile);
+  if (!meta) return null;
+  const matchesCamp =
+    (meta.campaignId && meta.campaignId === campaign.id) ||
+    (!meta.campaignId && meta.campaignName === campaign.name);
+  return matchesCamp ? meta.arcNumber : null;
 }
 
 function transcriptMatchesCampaignArc(transcriptFile: string, campaign: CampaignMeta): boolean {
-  return parseCampaignArcFromTranscriptHead(transcriptFile, campaign.name) === campaign.arcNumber;
+  return matchTranscriptCampaignArc(transcriptFile, campaign) === campaign.arcNumber;
 }
 
 function extractFirstUserSnippet(transcriptFile: string): string {
@@ -402,7 +546,7 @@ export function discoverAllCampaignSessions(
         const convId = entry.name;
         const fp = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
         if (!fs.existsSync(fp)) continue;
-        const matchedArc = parseCampaignArcFromTranscriptHead(fp, campaign.name);
+        const matchedArc = matchTranscriptCampaignArc(fp, campaign);
         if (matchedArc === null) continue;
         const existing = byConv.get(convId);
         byConv.set(convId, {
@@ -980,7 +1124,7 @@ export function extractLatestTurnFromTranscript(
     if (
       rec.type === 'SYSTEM_MESSAGE' &&
       typeof rec.content === 'string' &&
-      rec.content.includes('[系统自动补录]')
+      unwrapHookSystemMessageContent(rec.content).startsWith('[系统自动补录]')
     ) {
       hasEarlierAutoCommitRetry = true;
       break;
@@ -1010,7 +1154,7 @@ export function extractLatestTurnFromTranscript(
       isAfterLatestUser &&
       rec.type === 'SYSTEM_MESSAGE' &&
       typeof rec.content === 'string' &&
-      rec.content.includes('[系统自动补录]')
+      unwrapHookSystemMessageContent(rec.content).startsWith('[系统自动补录]')
     ) {
       hasAutoCommitRetry = true;
       autoCommitRetryCount += 1;
@@ -1054,9 +1198,11 @@ export function extractLatestTurnFromTranscript(
         }
       }
       prevStepWasToolCall = false;
-      const ref = parseCommittedRefFromText(rec.content, stepIdx);
-      if (ref?.turnId) {
-        latestCommittedTurnId = ref.turnId;
+      if (!isErroredPlannerResponseStep(rec)) {
+        const ref = parseCommittedRefFromText(rec.content, stepIdx);
+        if (ref?.turnId) {
+          latestCommittedTurnId = ref.turnId;
+        }
       }
     } else {
       prevStepWasToolCall = false;
@@ -1145,7 +1291,11 @@ export function inspectUncommittedTurnForContinue(params: {
       ) {
         cur.proseParts.push(cleaned);
       }
-    } else if (rec.type === 'GENERIC' && typeof rec.content === 'string') {
+    } else if (
+      rec.type === 'GENERIC' &&
+      typeof rec.content === 'string' &&
+      !isErroredPlannerResponseStep(rec)
+    ) {
       const ref = parseCommittedRefFromText(rec.content, stepIdx);
       if (ref?.turnId) {
         cur.committedTurnId = ref.turnId;
@@ -1261,16 +1411,31 @@ export function inspectTranscriptForStartEligibility(
   let toolCalls = 0;
   let firstAssistantText = '';
 
+  let prevPlannerWasOnlyWakeupTool = false;
   for (const step of loaded.activeSteps) {
     const t = typeof step.type === 'string' ? step.type : '';
     const content = typeof step.content === 'string' ? step.content : '';
     if (t === 'USER_INPUT') {
+      prevPlannerWasOnlyWakeupTool = false;
       userTurns += 1;
       const clean = stripLeadingMentionsForCommand(sanitizeHostUserMessage(content));
       if (/^\/(rp|rp-open|rp-start)\b/i.test(clean)) {
         wakeupSlashTurns += 1;
       }
     } else if (t === 'PLANNER_RESPONSE') {
+      const toolCalls = Array.isArray(step.tool_calls)
+        ? step.tool_calls
+        : Array.isArray(step.toolCalls)
+          ? step.toolCalls
+          : [];
+      const calledNames = toolCalls
+        .map((tc) =>
+          tc && typeof tc === 'object' ? String((tc as Record<string, unknown>).name || '') : '',
+        )
+        .filter(Boolean);
+      prevPlannerWasOnlyWakeupTool =
+        calledNames.length > 0 &&
+        calledNames.every((n) => /(?:^|_)(?:rp_open_reader|rp_session_anchor)$/i.test(n));
       const text = content.trim();
       if (text) {
         // Ignore single-glyph `✦` acknowledgements produced by `/rp` anchor/reader launch
@@ -1288,9 +1453,14 @@ export function inspectTranscriptForStartEligibility(
       t !== 'PLANNER_RESPONSE' &&
       t !== 'CHECKPOINT'
     ) {
-      // Ignore AgyTavern's own `/rp` reader-open & session-anchor tool steps so a fresh `/rp` chat stays bindable
-      const rawStep = JSON.stringify(step);
-      if (/rp_open_reader|rp_session_anchor|已打开 AgyTavern|AgyTavern 会话锚点/.test(rawStep)) {
+      // Ignore AgyTavern's own `/rp` reader-open & session-anchor tool steps so a fresh `/rp` chat stays bindable,
+      // without falsely ignoring arbitrary read_file/grep outputs that merely mention `rp_open_reader` in source code.
+      const body = stripHostToolTimestampHeader(content);
+      const isWakeupReceipt =
+        body.length > 0 &&
+        body.length <= 600 &&
+        /^(?:✦\s*)?(?:已打开 AgyTavern|AgyTavern 会话锚点|AgyTavern 阅读器)/.test(body);
+      if (prevPlannerWasOnlyWakeupTool || isWakeupReceipt) {
         continue;
       }
       // Any other executed tool call / generic tool result indicates a real active session
@@ -1388,12 +1558,13 @@ export function extractOocExcerptsFromTranscript(
       const next = loaded.activeSteps[j];
       if (next.type === 'USER_INPUT') break;
       if (next.type === 'SYSTEM_MESSAGE' && typeof next.content === 'string') {
-        if (/\[本轮锚点 · (?:持久 OOC 模式|单轮 OOC 讨论)\]/.test(next.content)) {
+        const unwrapped = unwrapHookSystemMessageContent(next.content);
+        if (/^\[本轮锚点 · (?:持久 OOC 模式|单轮 OOC 讨论)\]/m.test(unwrapped)) {
           turnAnchorIsOoc = true;
-          if (next.content.includes('[本轮锚点 · 持久 OOC 模式]')) {
+          if (/^\[本轮锚点 · 持久 OOC 模式\]/m.test(unwrapped)) {
             inPersistentOoc = true;
           }
-        } else if (next.content.includes('[本轮锚点 · 正文流式模式')) {
+        } else if (/^\[本轮锚点 · 正文流式模式/m.test(unwrapped)) {
           turnAnchorIsTheater = true;
           inPersistentOoc = false;
         }

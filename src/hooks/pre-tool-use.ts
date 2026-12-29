@@ -1,6 +1,10 @@
 import { TavernStore } from '../shared/storage.js';
-import { resolveOrRegisterConversationBranch } from '../shared/branch-engine.js';
-import { readTranscriptTelemetry } from '../shared/telemetry.js';
+import {
+  parseTranscriptHeaderMeta,
+  resolveOrRegisterConversationBranch,
+} from '../shared/branch-engine.js';
+import { readTranscriptTelemetry, resolveTranscriptPath } from '../shared/telemetry.js';
+import type { CampaignBranch, CampaignMeta, HookRuntimeState } from '../shared/types.js';
 import {
   extractAgyTavernToolCall,
   hashCanonicalToolArgs,
@@ -36,6 +40,59 @@ export interface PreToolUseOutput {
 }
 
 /**
+ * Resolve the campaign & branch for PreToolUse strictly WITHOUT mutating `branches.json`
+ * or `sessions.json`. If a genuine forked RP conversation somehow reached PreToolUse before
+ * PreInvocation registered it, detect its `SYSTEM_MESSAGE` header read-only so sandbox
+ * enforcement still holds without creating branch records as a tool-hook side effect.
+ */
+function resolveConversationForPreToolUse(params: {
+  store: TavernStore;
+  conversationId: string;
+  transcriptPath?: string;
+  hookState: HookRuntimeState;
+}): { campaign: CampaignMeta; branch: CampaignBranch; isUnregisteredFork: boolean } | null {
+  const { store, conversationId, transcriptPath, hookState } = params;
+  const registered = resolveOrRegisterConversationBranch({
+    store,
+    conversationId,
+    transcriptPath,
+    hookState,
+    allowFallback: false,
+    allowAutoRegister: false,
+  });
+  if (registered) {
+    return {
+      campaign: registered.campaign,
+      branch: registered.branch,
+      isUnregisteredFork: false,
+    };
+  }
+
+  const resolvedFp = resolveTranscriptPath(transcriptPath, conversationId);
+  if (!resolvedFp) return null;
+  const header = parseTranscriptHeaderMeta(resolvedFp);
+  if (!header) return null;
+  const allCampaigns = store.listCampaigns();
+  const matchedCamp =
+    (header.campaignId ? allCampaigns.find((c) => c.id === header.campaignId) : undefined) ||
+    allCampaigns.find((c) => c.name === header.campaignName);
+  if (!matchedCamp) return null;
+
+  const branches = store.listBranches(matchedCamp.id);
+  const fallbackBranch =
+    (header.branchId ? branches.find((b) => b.id === header.branchId) : undefined) ||
+    store.getActiveBranch(matchedCamp.id) ||
+    branches[branches.length - 1];
+  if (!fallbackBranch) return null;
+
+  return {
+    campaign: matchedCamp,
+    branch: fallbackBranch,
+    isUnregisteredFork: true,
+  };
+}
+
+/**
  * PreToolUse hook:
  * 1. For AgyTavern MCP tools: records an exact host-authenticated routing ticket keyed by
  *    `(toolName, canonicalArgsHash)` RIGHT BEFORE execution (eliminating concurrent
@@ -64,12 +121,11 @@ export async function runPreToolUse(
     }
 
     const hookState = store.getHookState();
-    const resolved = resolveOrRegisterConversationBranch({
+    const resolved = resolveConversationForPreToolUse({
       store,
       conversationId: convId,
       transcriptPath: payload.transcriptPath,
       hookState,
-      allowFallback: false,
     });
 
     if (resolved && DIRECTOR_BLOCKED_MCP_TOOLS.has(extractedMcp.toolName)) {
@@ -81,6 +137,7 @@ export async function runPreToolUse(
 
     const convTurnCtx = store.getConversationTurnContext(convId);
     const argsHash = hashCanonicalToolArgs(extractedMcp.toolArgs);
+    const registeredMatch = resolved && !resolved.isUnregisteredFork ? resolved : null;
 
     writeToolRoutingTicket(store.dataDir, {
       ...(payload.toolCall?.id ? { toolCallId: payload.toolCall.id } : {}),
@@ -89,11 +146,14 @@ export async function runPreToolUse(
       conversationId: convId,
       transcriptPath:
         payload.transcriptPath ||
-        resolved?.branch.transcriptPath ||
+        registeredMatch?.branch.transcriptPath ||
         convTurnCtx?.transcriptPath,
-      campaignId: resolved?.campaign.id || '',
-      branchId: resolved?.branch.id || '',
-      arcNumber: resolved?.branch.arcNumber ?? resolved?.campaign.arcNumber ?? convTurnCtx?.arcNumber,
+      campaignId: registeredMatch?.campaign.id || '',
+      branchId: registeredMatch?.branch.id || '',
+      arcNumber:
+        registeredMatch?.branch.arcNumber ??
+        registeredMatch?.campaign.arcNumber ??
+        convTurnCtx?.arcNumber,
       eligibleForBind: convTurnCtx?.eligibleForBind,
       captureFromStepIndex: convTurnCtx?.captureFromStepIndex,
       createdAtMs: Date.now(),
@@ -113,17 +173,24 @@ export async function runPreToolUse(
   }
 
   const hookState = store.getHookState();
-  const resolved = resolveOrRegisterConversationBranch({
+  const resolved = resolveConversationForPreToolUse({
     store,
     conversationId: convId,
     transcriptPath: payload.transcriptPath,
     hookState,
-    allowFallback: false,
   });
 
   // Never interfere with non-RP coding chats or unbound `rp-studio-editor` sessions
   if (!resolved) {
     return { decision: 'allow' };
+  }
+
+  // Never allow an unregistered fork to write directly into its parent branch's `state/`
+  if (resolved.isUnregisteredFork && nativeCall.kind === 'write') {
+    return {
+      decision: 'deny',
+      reason: '当前分叉对话尚未完成分支初始化，暂不可写入父分支状态目录；请稍候或重新发送消息完成分支注册。',
+    };
   }
 
   const verdict = evaluateDirectorFileAccess({
@@ -138,6 +205,10 @@ export async function runPreToolUse(
 
   if (verdict.decision !== 'allow') {
     return { decision: verdict.decision, reason: verdict.reason };
+  }
+
+  if (resolved.isUnregisteredFork) {
+    return { decision: 'allow' };
   }
 
   if (nativeCall.kind === 'read' && verdict.resolvedPath) {

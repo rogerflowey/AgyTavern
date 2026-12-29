@@ -73,6 +73,7 @@ export async function runStop(
     fallbackCampaignId: cfg.activeCampaignId,
     hookState,
     allowFallback: false,
+    allowAutoRegister: false,
   });
   if (!resolved) return {};
 

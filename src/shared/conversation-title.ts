@@ -17,6 +17,15 @@ export interface ConversationTitleApiOptions {
   timeoutMs?: number;
 }
 
+export interface AntigravityConversationMeta {
+  id: string;
+  parentConversationId?: string;
+  rootConversationId?: string;
+  projectId?: string;
+  tags?: string[];
+  title?: string;
+}
+
 const MAX_PENDING_AGE_MS = 10 * 60 * 1000;
 const MAX_PENDING_ATTEMPTS = 5;
 
@@ -161,6 +170,157 @@ function readLsEnv(opts?: ConversationTitleApiOptions): { lsAddress: string; csr
 export function hasConversationServiceEnv(opts?: ConversationTitleApiOptions): boolean {
   const { lsAddress, csrfToken } = readLsEnv(opts);
   return Boolean(lsAddress && csrfToken);
+}
+
+function parseConversationMetaObject(
+  raw: unknown,
+  fallbackId = '',
+): AntigravityConversationMeta | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const root = raw as Record<string, unknown>;
+  const conv =
+    (root.conversation && typeof root.conversation === 'object' && !Array.isArray(root.conversation)
+      ? (root.conversation as Record<string, unknown>)
+      : root.response && typeof root.response === 'object' && !Array.isArray(root.response)
+        ? (root.response as Record<string, unknown>)
+        : root);
+  const meta =
+    (conv.metadata && typeof conv.metadata === 'object' && !Array.isArray(conv.metadata)
+      ? (conv.metadata as Record<string, unknown>)
+      : conv.conversationMetadata &&
+          typeof conv.conversationMetadata === 'object' &&
+          !Array.isArray(conv.conversationMetadata)
+        ? ((conv.conversationMetadata as Record<string, unknown>).metadata as
+            | Record<string, unknown>
+            | undefined) || (conv.conversationMetadata as Record<string, unknown>)
+        : {});
+  const annotations =
+    conv.annotations && typeof conv.annotations === 'object' && !Array.isArray(conv.annotations)
+      ? (conv.annotations as Record<string, unknown>)
+      : {};
+
+  const id =
+    (typeof conv.id === 'string' && conv.id.trim()) ||
+    (typeof conv.conversationId === 'string' && conv.conversationId.trim()) ||
+    fallbackId;
+  if (!id) return null;
+
+  const parentConversationId =
+    (typeof meta.parentConversationId === 'string' && meta.parentConversationId.trim()) ||
+    (typeof meta.parent_conversation_id === 'string' && meta.parent_conversation_id.trim()) ||
+    undefined;
+  const rootConversationId =
+    (typeof meta.rootConversationId === 'string' && meta.rootConversationId.trim()) ||
+    (typeof meta.root_conversation_id === 'string' && meta.root_conversation_id.trim()) ||
+    undefined;
+  const projectId =
+    (typeof meta.projectId === 'string' && meta.projectId.trim()) ||
+    (typeof meta.project_id === 'string' && meta.project_id.trim()) ||
+    undefined;
+  const title =
+    (typeof annotations.title === 'string' && annotations.title.trim()) || undefined;
+  const tags = Array.isArray(meta.tags)
+    ? meta.tags.map((t) => String(t).trim()).filter(Boolean)
+    : undefined;
+
+  return {
+    id,
+    ...(parentConversationId ? { parentConversationId } : {}),
+    ...(rootConversationId ? { rootConversationId } : {}),
+    ...(projectId ? { projectId } : {}),
+    ...(tags && tags.length > 0 ? { tags } : {}),
+    ...(title ? { title } : {}),
+  };
+}
+
+/**
+ * Call Antigravity's documented `ConversationService/GetConversation` HTTP+JSON RPC
+ * to read host-authenticated immutable conversation metadata (`parentConversationId`,
+ * `rootConversationId`, `projectId`, `tags`) without inspecting transcript text.
+ */
+export async function getAntigravityConversationMeta(
+  conversationId: string,
+  opts?: ConversationTitleApiOptions,
+): Promise<AntigravityConversationMeta | null> {
+  if (!isAntigravityConversationId(conversationId)) return null;
+  const { lsAddress, csrfToken } = readLsEnv(opts);
+  if (!lsAddress || !csrfToken) return null;
+  const fetchFn = opts?.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== 'function') return null;
+
+  const baseUrl = /^https?:\/\//i.test(lsAddress)
+    ? lsAddress.replace(/\/+$/, '')
+    : `http://${lsAddress}`;
+  const url = `${baseUrl}/product.v1.ConversationService/GetConversation`;
+  const timeoutMs = opts?.timeoutMs ?? 1500;
+
+  try {
+    const res = await fetchFn(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': csrfToken,
+      },
+      body: JSON.stringify({ conversationId }),
+      signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as unknown;
+    return parseConversationMetaObject(data, conversationId);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Call Antigravity's documented `ConversationService/ListConversations` HTTP+JSON RPC
+ * filtered by `parentConversationId` to discover interactive child forks directly from
+ * the host without scanning `brain/*` transcripts on disk.
+ */
+export async function listAntigravityChildConversations(
+  parentConversationId: string,
+  opts?: ConversationTitleApiOptions,
+): Promise<AntigravityConversationMeta[] | null> {
+  if (!isAntigravityConversationId(parentConversationId)) return null;
+  const { lsAddress, csrfToken } = readLsEnv(opts);
+  if (!lsAddress || !csrfToken) return null;
+  const fetchFn = opts?.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== 'function') return null;
+
+  const baseUrl = /^https?:\/\//i.test(lsAddress)
+    ? lsAddress.replace(/\/+$/, '')
+    : `http://${lsAddress}`;
+  const url = `${baseUrl}/product.v1.ConversationService/ListConversations`;
+  const timeoutMs = opts?.timeoutMs ?? 1500;
+
+  try {
+    const res = await fetchFn(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': csrfToken,
+      },
+      body: JSON.stringify({
+        parentConversationId,
+        pageSize: 100,
+        includeArchived: false,
+      }),
+      signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Record<string, unknown>;
+    const list = Array.isArray(data?.conversations) ? data.conversations : [];
+    const out: AntigravityConversationMeta[] = [];
+    for (const item of list) {
+      const parsed = parseConversationMetaObject(item);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 /**

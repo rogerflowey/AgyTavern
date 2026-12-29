@@ -82,6 +82,7 @@ export async function runPostToolUse(
     transcriptPath: payload.transcriptPath,
     hookState,
     allowFallback: false,
+    allowAutoRegister: false,
   });
   if (!resolved) {
     return {};

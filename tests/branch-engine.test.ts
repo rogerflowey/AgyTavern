@@ -10,10 +10,32 @@ import {
   getBranchAncestryTurns,
   parseTranscriptHeaderMeta,
   resolveBranchFromTurnBeacon,
+  resolveConversationBranchByHostParent,
   resolveOrRegisterConversationBranch,
+  syncDiscoveredBranchesFromBrain,
 } from '../src/shared/branch-engine.js';
+import {
+  discoverAllCampaignSessions,
+  inspectTranscriptForStartEligibility,
+  parseCommittedRefFromText,
+  readTranscriptTelemetry,
+} from '../src/shared/telemetry.js';
+import {
+  getAntigravityConversationMeta,
+  listAntigravityChildConversations,
+} from '../src/shared/conversation-title.js';
+import { resolveAgySidecarConversation } from '../src/core/session-context.js';
+import { computeQuickStateVersion, createAppEngineRuntime } from '../src/core/state-builder.js';
+import {
+  claimToolRoutingTicket,
+  writeToolRoutingTicket,
+} from '../src/shared/tool-routing.js';
+import { readBranchStateWorkspace } from '../src/shared/branch-workspace.js';
 import { runSessionStart } from '../src/hooks/session-start.js';
 import { runPreInvocation } from '../src/hooks/pre-invocation.js';
+import { runPreToolUse } from '../src/hooks/pre-tool-use.js';
+import { runPostToolUse } from '../src/hooks/post-tool-use.js';
+import { runStop } from '../src/hooks/stop.js';
 
 function writeTranscript(
   brainRoot: string,
@@ -847,5 +869,555 @@ describe('Branch DAG, Infinite Forking & Per-Branch Compaction', () => {
     expect(formatBranchLabel('🌿 分支 1（自 #30 分叉 · 第 2 段）', 2, true)).toBe(
       '🌿 分支 1（自 #30 分叉 · 第 2 段）',
     );
+  });
+
+  it('never hijacks an unbound monitoring conversation whose tool outputs quote an RP transcript header', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-monitor-iso-'));
+    const brainRoot = path.join(tmpRoot, 'brain');
+    try {
+      const store = new TavernStore(tmpRoot);
+      const card = store.saveCard({
+        id: 'card_monitor_iso',
+        name: '星域监控测试卡',
+        description: 'desc',
+        personality: '',
+        scenario: '',
+        firstMessage: '开场白',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        importedAt: new Date().toISOString(),
+      });
+      const camp = store.createCampaign({ name: '飞向星空监控测试', cardId: card.id });
+      const mainBranch = store.getActiveBranch(camp.id)!;
+      const realHostBanner =
+        'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n' +
+        '<SYSTEM_MESSAGE>\n' +
+        'The following system message was injected by a PreInvocation hook:\n' +
+        `[AgyTavern · 当前剧目：${camp.name} | 第 1 段 | id:${camp.id} | 分支:${mainBranch.id} | 预设：默认 | 用户：User | 角色：${card.name}]\n\n` +
+        '---\n正文指令\n</SYSTEM_MESSAGE>';
+
+      const mainLogDir = path.join(brainRoot, 'conv-main-rp', '.system_generated', 'logs');
+      fs.mkdirSync(mainLogDir, { recursive: true });
+      const mainTranscript = path.join(mainLogDir, 'transcript.jsonl');
+      fs.writeFileSync(
+        mainTranscript,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '/rp' }),
+          JSON.stringify({ step_index: 1, type: 'SYSTEM_MESSAGE', content: realHostBanner }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      store.saveBranch(camp.id, {
+        ...mainBranch,
+        conversationId: 'conv-main-rp',
+        transcriptPath: mainTranscript,
+      });
+
+      // Normal monitoring conversation reads main RP transcript, quotes banner in reply,
+      // and even receives a non-hook SYSTEM_MESSAGE (e.g. subagent report) mentioning the banner.
+      const monitorLogDir = path.join(brainRoot, 'conv-monitor-a446', '.system_generated', 'logs');
+      fs.mkdirSync(monitorLogDir, { recursive: true });
+      const monitorTranscript = path.join(monitorLogDir, 'transcript.jsonl');
+      const monitorFullTranscript = path.join(monitorLogDir, 'transcript_full.jsonl');
+      const monitorLines = [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          content: `<USER_REQUEST>\n帮我监控主线会话 conv-main-rp，标头是 [AgyTavern · 当前剧目：${camp.name} | 第 1 段 | id:${camp.id} | 分支:${mainBranch.id}]\n</USER_REQUEST>`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'GENERIC',
+          content: `Showing lines 1-2 of 2\n${JSON.stringify({ step_index: 1, type: 'SYSTEM_MESSAGE', content: realHostBanner })}`,
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          content: `主线标头为 [AgyTavern · 当前剧目：${camp.name} | 第 1 段 | id:${camp.id} | 分支:${mainBranch.id}]`,
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'SYSTEM_MESSAGE',
+          content:
+            'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nMessage from subagent researcher:\n' +
+            `Found banner [AgyTavern · 当前剧目：${camp.name} | 第 1 段 | id:${camp.id} | 分支:${mainBranch.id}] in logs.\n</SYSTEM_MESSAGE>`,
+        }),
+      ].join('\n') + '\n';
+      fs.writeFileSync(monitorTranscript, monitorLines, 'utf8');
+      fs.writeFileSync(monitorFullTranscript, monitorLines, 'utf8');
+
+      // 1. Header parser, branch discovery, and session discovery all reject non-SessionStart occurrences
+      expect(parseTranscriptHeaderMeta(monitorFullTranscript)).toBeNull();
+      expect(parseTranscriptHeaderMeta(monitorTranscript)).toBeNull();
+      expect(
+        resolveOrRegisterConversationBranch({
+          store,
+          conversationId: 'conv-monitor-a446',
+          transcriptPath: monitorFullTranscript,
+          hookState: store.getHookState(),
+          brainRootOverride: brainRoot,
+          allowFallback: false,
+        }),
+      ).toBeNull();
+      expect(
+        syncDiscoveredBranchesFromBrain(store, camp, store.getHookState(), brainRoot).some(
+          (b) => b.conversationId === 'conv-monitor-a446',
+        ),
+      ).toBe(false);
+      expect(
+        discoverAllCampaignSessions(camp, store, store.getHookState(), brainRoot).some(
+          (s) => s.conversationId === 'conv-monitor-a446',
+        ),
+      ).toBe(false);
+
+      // 2. PostToolUse, PreToolUse (MCP + native file reads), PreInvocation, and Stop stay 100% unbound
+      await runPostToolUse(
+        {
+          conversationId: 'conv-monitor-a446',
+          transcriptPath: monitorFullTranscript,
+          toolCall: { id: 'tc1', name: 'read_file', args: { Path: mainTranscript } },
+        },
+        tmpRoot,
+      );
+      const mcpPre = await runPreToolUse(
+        {
+          conversationId: 'conv-monitor-a446',
+          transcriptPath: monitorFullTranscript,
+          toolCall: { id: 'tc2', name: 'mcp_agy-tavern_agy-tavern_rp_inspect_campaign_index', args: {} },
+        },
+        tmpRoot,
+      );
+      expect(mcpPre.decision).toBe('allow');
+      const readMainLogPre = await runPreToolUse(
+        {
+          conversationId: 'conv-monitor-a446',
+          transcriptPath: monitorFullTranscript,
+          toolCall: { id: 'tc3', name: 'read_file', args: { Path: mainTranscript } },
+        },
+        tmpRoot,
+      );
+      expect(readMainLogPre.decision).toBe('allow');
+      const readCfgPre = await runPreToolUse(
+        {
+          conversationId: 'conv-monitor-a446',
+          transcriptPath: monitorFullTranscript,
+          toolCall: {
+            id: 'tc4',
+            name: 'read_file',
+            args: { Path: path.join(store.dataDir, 'config.json') },
+          },
+        },
+        tmpRoot,
+      );
+      expect(readCfgPre.decision).toBe('allow');
+      expect(
+        await runPreInvocation(
+          {
+            conversationId: 'conv-monitor-a446',
+            invocationNum: 0,
+            lastUserInput: '继续检查日志',
+            transcriptPath: monitorFullTranscript,
+          },
+          tmpRoot,
+        ),
+      ).toEqual({});
+      expect(
+        await runStop(
+          {
+            conversationId: 'conv-monitor-a446',
+            transcriptPath: monitorFullTranscript,
+            terminationReason: 'NO_TOOL_CALL',
+          },
+          tmpRoot,
+        ),
+      ).toEqual({});
+      expect(store.listBranches(camp.id).map((b) => b.conversationId)).toEqual(['conv-main-rp']);
+
+      // 3. Genuine Fork with Antigravity `<SYSTEM_MESSAGE>` host wrapper is still parsed, sandboxed
+      //    read-only in PreToolUse (without mutating branches.json), and registered cleanly in PreInvocation
+      const realForkDir = path.join(brainRoot, 'conv-real-fork', '.system_generated', 'logs');
+      fs.mkdirSync(realForkDir, { recursive: true });
+      const realForkTr = path.join(realForkDir, 'transcript_full.jsonl');
+      fs.writeFileSync(
+        realForkTr,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '/rp' }),
+          JSON.stringify({ step_index: 1, type: 'SYSTEM_MESSAGE', content: realHostBanner }),
+          JSON.stringify({ step_index: 2, type: 'USER_INPUT', content: '走向新分叉' }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      const parsedForkHeader = parseTranscriptHeaderMeta(realForkTr);
+      expect(parsedForkHeader).toEqual({
+        campaignName: camp.name,
+        arcNumber: 1,
+        campaignId: camp.id,
+        branchId: mainBranch.id,
+      });
+      const forkTel = readTranscriptTelemetry(realForkTr, 'conv-real-fork');
+      expect(forkTel?.hasActiveSessionStart).toBe(true);
+
+      // Even before PreInvocation registers the fork, PreToolUse enforces sandbox without mutating branches.json
+      const forkBlockedMcp = await runPreToolUse(
+        {
+          conversationId: 'conv-real-fork',
+          transcriptPath: realForkTr,
+          toolCall: { id: 'tc5', name: 'mcp_agy-tavern_agy-tavern_rp_inspect_campaign_index', args: {} },
+        },
+        tmpRoot,
+      );
+      expect(forkBlockedMcp.decision).toBe('deny');
+      const forkBlockedParentWrite = await runPreToolUse(
+        {
+          conversationId: 'conv-real-fork',
+          transcriptPath: realForkTr,
+          toolCall: {
+            id: 'tc6',
+            name: 'write_file',
+            args: {
+              Path: path.join(store.branchDir(camp.id, mainBranch.id), 'state', 'director-notes.md'),
+            },
+          },
+        },
+        tmpRoot,
+      );
+      expect(forkBlockedParentWrite.decision).toBe('deny');
+      expect(store.listBranches(camp.id).some((b) => b.conversationId === 'conv-real-fork')).toBe(
+        false,
+      );
+
+      // Rewound Turn 1 SYSTEM_MESSAGE overwritten by a newer step_index is ignored
+      const rewoundTr = path.join(tmpRoot, 'rewound.jsonl');
+      fs.writeFileSync(
+        rewoundTr,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'old' }),
+          JSON.stringify({ step_index: 1, type: 'SYSTEM_MESSAGE', content: realHostBanner }),
+          JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'rewound non-rp turn' }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      expect(parseTranscriptHeaderMeta(rewoundTr)).toBeNull();
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports host parentConversationId fork registration, guards subagents, and fixes all 3 fork state gaps', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-host-fork-'));
+    try {
+      const store = new TavernStore(tmpRoot);
+      const card = store.saveCard({
+        id: 'card_host_fork',
+        name: '宿主父子边测试卡',
+        description: 'desc',
+        personality: '',
+        scenario: '',
+        firstMessage: '开场白',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        importedAt: new Date().toISOString(),
+      });
+      const camp = store.createCampaign({ name: '宿主分叉测试剧目', cardId: card.id });
+      const mainBranch = store.saveBranch(camp.id, {
+        ...store.getActiveBranch(camp.id)!,
+        conversationId: 'conv-host-main',
+        initialVars: {},
+      });
+
+      // --- Fork Bug #2 (0-floor OOC prep): live vars + disk state/ are preserved on 0-floor Fork ---
+      store.saveCampaignVars(camp.id, { charName: '林汐', level: 3 }, mainBranch.id);
+      const mainStateDir = path.join(store.branchDir(camp.id, mainBranch.id), 'state');
+      fs.mkdirSync(path.join(mainStateDir, 'panels'), { recursive: true });
+      fs.writeFileSync(path.join(mainStateDir, 'director-notes.md'), '0楼车卡暗线备忘\n', 'utf8');
+      fs.writeFileSync(
+        path.join(mainStateDir, 'panels', 'character_sheet.md'),
+        '---json\n{"key":"character_sheet","title":"角色卡"}\n---\nHP: 28/28\n',
+        'utf8',
+      );
+      // Parent lore dedup state (Turn 0 constant + Turn 1 dynamic + Turn 3 future dynamic)
+      store.saveConversationHookState('conv-host-main', {
+        campaignId: camp.id,
+        arcNumber: 1,
+        injectedLoreUids: {
+          'wb:test:const_0': 0,
+          'wb:test:dyn_1': 1,
+          'wb:test:dyn_3': 3,
+        },
+        triggeredLoreLog: [
+          { key: 'wb:test:const_0', comment: '常驻', source: 'wb', constant: true, matchedKeys: [], turnNum: 0, recursionDepth: 0 },
+          { key: 'wb:test:dyn_1', comment: '动态1', source: 'wb', constant: false, matchedKeys: ['a'], turnNum: 1, recursionDepth: 0 },
+          { key: 'wb:test:dyn_3', comment: '动态3', source: 'wb', constant: false, matchedKeys: ['c'], turnNum: 3, recursionDepth: 0 },
+        ],
+        turnCounter: 3,
+        lastInjectedAt: new Date().toISOString(),
+        sessionInjected: true,
+      });
+
+      // 1. Subagent guard: child with parentConversationId pointing to main, but fresh transcript lacking SessionStart
+      const subagentTr = path.join(tmpRoot, 'subagent.jsonl');
+      fs.writeFileSync(
+        subagentTr,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'Subagent research task' }),
+          JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'Working on task...' }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      expect(
+        resolveConversationBranchByHostParent({
+          store,
+          conversationId: 'conv-subagent-1',
+          transcriptPath: subagentTr,
+          parentConversationId: 'conv-host-main',
+          hookState: store.getHookState(),
+        }),
+      ).toBeNull();
+
+      // 2. Host-authenticated negative proof: top-level conversation (`hostParentChecked: true`, no parent) stays unbound
+      const topLevelSidecar = resolveAgySidecarConversation(
+        store,
+        'conv-top-level-normal',
+        store.getHookState(),
+        { hostParentChecked: true },
+      );
+      expect(topLevelSidecar?.campaign).toBeNull();
+
+      // 3. Genuine 0-floor Fork via host parentConversationId (with cloned SessionStart & 2 completed user turns)
+      const fork0Tr = path.join(tmpRoot, 'fork0.jsonl');
+      fs.writeFileSync(
+        fork0Tr,
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: 'SYSTEM_MESSAGE',
+            content: `[AgyTavern · 当前剧目：${camp.name} | 第 1 段 | id:${camp.id} | 分支:${mainBranch.id}]`,
+          }),
+          JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: '车卡第一轮' }),
+          JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: '好的' }),
+          JSON.stringify({ step_index: 3, type: 'USER_INPUT', content: '车卡第二轮' }),
+          JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', content: '完成' }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      const forkRes = resolveConversationBranchByHostParent({
+        store,
+        conversationId: 'conv-fork-ooc',
+        transcriptPath: fork0Tr,
+        parentConversationId: 'conv-host-main',
+        hookState: store.getHookState(),
+      });
+      expect(forkRes?.isNewlyForked).toBe(true);
+      const forkBranch = forkRes!.branch;
+      expect(forkBranch.parentBranchId).toBe(mainBranch.id);
+
+      // Fork Bug #2 verified: 0-floor OOC prep vars & disk state/ survived!
+      expect(store.getCampaignVars(camp.id, forkBranch.id)).toMatchObject({
+        charName: '林汐',
+        level: 3,
+      });
+      const forkWs = readBranchStateWorkspace(store, camp.id, forkBranch.id);
+      expect(forkWs.directorNotes).toContain('0楼车卡暗线备忘');
+      expect(forkWs.panels.map((p) => p.key)).toContain('character_sheet');
+
+      // Fork Bug #3 verified: constant (0) + Turn 1 lore inherited, future Turn 3 lore excluded!
+      const forkConvState = store.getConversationHookState('conv-fork-ooc');
+      expect(forkConvState?.injectedLoreUids).toEqual({
+        'wb:test:const_0': 0,
+        'wb:test:dyn_1': 1,
+      });
+      expect(forkConvState?.turnCounter).toBe(2);
+
+      // Fork Bug #1 verified: first PreInvocation on forked branch announces new state/ & history/ paths ONCE
+      const preForkTurn1 = await runPreInvocation(
+        {
+          conversationId: 'conv-fork-ooc',
+          invocationNum: 0,
+          lastUserInput: '正式开演',
+          transcriptPath: fork0Tr,
+        },
+        tmpRoot,
+      );
+      const joined1 = (preForkTurn1.injectSteps || [])
+        .map((s) => s.systemMessage.systemMessage)
+        .join('\n');
+      expect(joined1).toContain('[分支路径更新 · 已切换至独立分支');
+      expect(joined1).toContain(forkBranch.id);
+
+      // Second PreInvocation on the same fork must NOT repeat the redirect notice
+      const preForkTurn2 = await runPreInvocation(
+        {
+          conversationId: 'conv-fork-ooc',
+          invocationNum: 0,
+          lastUserInput: '继续行动',
+          transcriptPath: fork0Tr,
+        },
+        tmpRoot,
+      );
+      const joined2 = (preForkTurn2.injectSteps || [])
+        .map((s) => s.systemMessage.systemMessage)
+        .join('\n');
+      expect(joined2).not.toContain('[分支路径更新 · 已切换至独立分支');
+
+      // 4. Explicit `/rp fork 1` command binds an offline unbound conversation as a fork
+      const manualForkRes = await runPreInvocation(
+        {
+          conversationId: 'conv-manual-fork',
+          invocationNum: 0,
+          lastUserInput: '/rp fork 1',
+        },
+        tmpRoot,
+      );
+      expect(manualForkRes.terminationBehavior).toBe('terminate');
+      expect(String(manualForkRes.injectSteps?.[0]?.systemMessage.metadata?.user_markdown || '')).toContain(
+        '已显式接管为新分支',
+      );
+      expect(store.findBranchByConversation(camp.id, 'conv-manual-fork')?.kind).toBe('fork');
+
+      // 5. ConversationService/GetConversation & ListConversations RPC parsing
+      const mockFetch = (async (url: string) => {
+        if (url.endsWith('/GetConversation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              conversation: {
+                id: 'conv-child-rpc',
+                metadata: {
+                  parentConversationId: 'conv-host-main',
+                  rootConversationId: 'conv-host-main',
+                  tags: ['rp'],
+                },
+                annotations: { title: '分支对话' },
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            conversations: [
+              { id: 'conv-child-rpc', metadata: { parentConversationId: 'conv-host-main' } },
+            ],
+          }),
+        };
+      }) as unknown as typeof fetch;
+
+      const meta = await getAntigravityConversationMeta('conv-child-rpc', {
+        lsAddress: '127.0.0.1:43210',
+        csrfToken: 'tok',
+        fetchImpl: mockFetch,
+      });
+      expect(meta).toMatchObject({
+        id: 'conv-child-rpc',
+        parentConversationId: 'conv-host-main',
+        rootConversationId: 'conv-host-main',
+        title: '分支对话',
+      });
+      const children = await listAntigravityChildConversations('conv-host-main', {
+        lsAddress: '127.0.0.1:43210',
+        csrfToken: 'tok',
+        fetchImpl: mockFetch,
+      });
+      expect(children?.map((c) => c.id)).toEqual(['conv-child-rpc']);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('hardens commit-receipt parsing, start-eligibility checks, ticket fallback isolation, and Sidecar state version paths', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-hardening-'));
+    try {
+      // 1. parseCommittedRefFromText accepts real receipts (including host Created At / Completed At headers)
+      expect(
+        parseCommittedRefFromText(
+          'Created At: 2026-12-29T15:00:00+08:00\nCompleted At: 2026-12-29T15:00:01+08:00\n✦ 第 #4 楼已归档（第 1 段） [id:turn_real_4]',
+          21,
+        ),
+      ).toEqual({ turnId: 'turn_real_4', floor: 4, stepIndex: 21 });
+
+      // Rejects read_file dumps / notes mentioning `[id:turn_...]` or quoting a receipt mid-file
+      expect(
+        parseCommittedRefFromText(
+          'Created At: 2026-12-29T15:00:00+08:00\nShowing lines 1-10 of 10\n- Note referencing [id:turn_fake_1]\n✦ 第 #1 楼已归档 [id:turn_fake_1]',
+          22,
+        ),
+      ).toBeNull();
+      expect(parseCommittedRefFromText('Found match: [id:turn_fake_2]', 23)).toBeNull();
+
+      // 2. inspectTranscriptForStartEligibility does NOT ignore read_file on code mentioning `rp_open_reader`
+      const codingTr = path.join(tmpRoot, 'coding-src.jsonl');
+      fs.writeFileSync(
+        codingTr,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'Inspect server/index.ts' }),
+          JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            content: '',
+            tool_calls: [{ name: 'read_file', args: { Path: '/repo/src/server/index.ts' } }],
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'GENERIC',
+            content: 'Showing lines 1-20 of 20\ncase "rp_open_reader": return ok;',
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      const elig = inspectTranscriptForStartEligibility(codingTr, 'conv-coding-src');
+      expect(elig.eligible).toBe(false);
+      expect(elig.toolCalls).toBe(1);
+
+      // 3. claimToolRoutingTicket refuses single-ticket fallback when explicit campaignId/conversationId conflicts
+      const store = new TavernStore(tmpRoot);
+      writeToolRoutingTicket(store.dataDir, {
+        toolName: 'rp_search_lore',
+        argsHash: 'aaaa1111bbbb2222',
+        conversationId: 'conv-A',
+        campaignId: 'camp-A',
+        branchId: 'main_arc1',
+        createdAtMs: Date.now(),
+      });
+      // Conflicting explicit campaignId -> MUST NOT steal conv-A's ticket!
+      expect(
+        claimToolRoutingTicket(store.dataDir, 'rp_search_lore', {
+          query: 'different',
+          campaignId: 'camp-B',
+        }),
+      ).toBeNull();
+      // Matching explicit campaignId -> allowed to claim coerced-args fallback ticket
+      const claimed = claimToolRoutingTicket(store.dataDir, 'rp_search_lore', {
+        query: 'coerced',
+        campaignId: 'camp-A',
+      });
+      expect(claimed?.conversationId).toBe('conv-A');
+
+      // 4. computeQuickStateVersion reacts immediately to `data/runtime/conv-turns/<id>.json` & `conversations/<id>.json`
+      const rt = createAppEngineRuntime(store);
+      const ctx = { host: 'agy-sidecar' as const, conversationId: 'conv-ver-1' };
+      const v1 = computeQuickStateVersion(rt, { sessionCtx: ctx });
+      store.saveActiveTurnContext({
+        conversationId: 'conv-ver-1',
+        campaignId: '',
+        branchId: '',
+        arcNumber: 1,
+        updatedAt: new Date().toISOString(),
+        eligibleForBind: true,
+      });
+      const v2 = computeQuickStateVersion(rt, { sessionCtx: ctx });
+      expect(v2).not.toBe(v1);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -12,23 +12,30 @@ import type { TavernStore } from './storage.js';
 import { foldAmendedTurns } from './amend.js';
 import {
   extractOocExcerptsFromTranscript,
+  parseTranscriptHeaderMeta,
   projectArcTurnsForTimeline,
   readTranscriptTelemetry,
   resolveTranscriptPath,
   sanitizeHostUserMessage,
   type LiveTranscriptTelemetry,
+  type TranscriptHeaderMeta,
 } from './telemetry.js';
 import {
+  branchDirectorNotesFile,
+  branchHistoryDir,
+  branchPanelsDir,
+  branchStateDir,
+  readBranchStateWorkspace,
+  STATE_EXTRA_FILES_VAR_KEY,
   syncBranchHistoryProjection,
   writeBranchStateWorkspaceFromVars,
 } from './branch-workspace.js';
+import {
+  DIRECTOR_NOTES_VAR_KEY,
+  PERSISTED_PANELS_VAR_KEY,
+} from './panel-ledger.js';
 
-export interface TranscriptHeaderMeta {
-  campaignName: string;
-  arcNumber: number;
-  campaignId?: string;
-  branchId?: string;
-}
+export { parseTranscriptHeaderMeta, type TranscriptHeaderMeta };
 
 export interface BranchTreeSummary {
   id: string;
@@ -50,40 +57,6 @@ export interface BranchTreeSummary {
   isPendingNext: boolean;
   lastActiveAt: string;
   lastSummary?: string;
-}
-
-/**
- * Parse the SessionStart / `/rp-start` banner from the first 32KB of an Antigravity transcript.jsonl.
- * Supports both new headers (`| id:camp_xxx | 分支:br_xxx`) and legacy headers (`[AgyTavern · 当前剧目：NAME | 第 N 段]`).
- */
-export function parseTranscriptHeaderMeta(transcriptFile: string): TranscriptHeaderMeta | null {
-  try {
-    const fd = fs.openSync(transcriptFile, 'r');
-    const buf = Buffer.alloc(32768);
-    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-    fs.closeSync(fd);
-    const head = buf.subarray(0, bytesRead).toString('utf8');
-    const startIdx = head.indexOf('[AgyTavern · 当前剧目：');
-    if (startIdx === -1) return null;
-    const endIdx = head.indexOf(']', startIdx);
-    const banner = head.slice(startIdx, endIdx === -1 ? startIdx + 300 : endIdx + 1);
-
-    const mainMatch = banner.match(/\[AgyTavern\s*·\s*当前剧目：([^|\]]+?)\s*\|\s*第\s*(\d+)\s*[段幕]/);
-    if (!mainMatch) return null;
-    const campaignName = mainMatch[1].trim();
-    const arcNumber = Number(mainMatch[2]);
-    const idMatch = banner.match(/\|\s*id:([\p{L}\p{N}_-]+)/u);
-    const brMatch = banner.match(/\|\s*分支:([a-zA-Z0-9_-]+)/);
-
-    return {
-      campaignName,
-      arcNumber,
-      ...(idMatch ? { campaignId: idMatch[1] } : {}),
-      ...(brMatch ? { branchId: brMatch[1] } : {}),
-    };
-  } catch {
-    return null;
-  }
 }
 
 function extractFirstUserPreview(transcriptFile: string): string {
@@ -153,6 +126,334 @@ function pickBestParentBranchForFork(
     if (exact) return exact;
   }
   return sameArcBranches[0] || branches[branches.length - 1];
+}
+
+function computeForkSeedVars(params: {
+  store: TavernStore;
+  campaign: CampaignMeta;
+  parentBranch: CampaignBranch;
+  storedArcTurns: StoryTurn[];
+  forkHead: StoryTurn | undefined;
+}): Record<string, unknown> {
+  const { store, campaign, parentBranch, storedArcTurns, forkHead } = params;
+  if (forkHead) {
+    return { ...(forkHead.varsSnapshot ?? {}) };
+  }
+
+  // 0 surviving floors in the forked transcript:
+  // - If parent already has committed floors, the user forked BEFORE Floor #1 -> restore Floor-0 `initialVars`.
+  // - If parent itself has 0 committed floors (e.g. OOC Session 0 character creation), inherit parent's
+  //   live `vars.json` + live `state/` workspace edits so prep work is NOT wiped to `{}`!
+  const parentHasCommittedTurns = storedArcTurns.some((t) =>
+    t.branchId ? t.branchId === parentBranch.id : parentBranch.id.startsWith('main_'),
+  );
+  if (parentHasCommittedTurns && parentBranch.initialVars !== undefined) {
+    return { ...parentBranch.initialVars };
+  }
+
+  const parentLiveVars: Record<string, unknown> = {
+    ...store.getCampaignVars(campaign.id, parentBranch.id),
+  };
+  try {
+    const disk = readBranchStateWorkspace(store, campaign.id, parentBranch.id);
+    if (disk.initialized) {
+      if (disk.panels.length > 0) {
+        parentLiveVars[PERSISTED_PANELS_VAR_KEY] = disk.panels;
+      }
+      if (disk.directorNotes.trim()) {
+        parentLiveVars[DIRECTOR_NOTES_VAR_KEY] = disk.directorNotes.trim();
+      }
+      if (Object.keys(disk.extraFiles).length > 0) {
+        parentLiveVars[STATE_EXTRA_FILES_VAR_KEY] = disk.extraFiles;
+      }
+    }
+  } catch {
+    // non-fatal workspace read
+  }
+  return parentLiveVars;
+}
+
+function inheritParentConvHookStateForFork(params: {
+  store: TavernStore;
+  campaign: CampaignMeta;
+  parentBranch: CampaignBranch;
+  childConversationId: string;
+  childTranscriptPath?: string;
+  tel: LiveTranscriptTelemetry | null;
+}): void {
+  const {
+    store,
+    campaign,
+    parentBranch,
+    childConversationId,
+    childTranscriptPath,
+    tel,
+  } = params;
+  if (!childConversationId) return;
+  if (store.getConversationHookState(childConversationId)) return;
+
+  const parentConvId = parentBranch.conversationId;
+  const parentState = parentConvId ? store.getConversationHookState(parentConvId) : null;
+  if (!parentState || parentState.campaignId !== campaign.id) return;
+
+  const priorCompletedUserTurns = tel
+    ? tel.lastRecordType === 'USER_INPUT'
+      ? Math.max(0, tel.totalUserTurns - 1)
+      : tel.totalUserTurns
+    : parentState.turnCounter || 0;
+  const cutoff = Math.max(0, Math.floor(priorCompletedUserTurns));
+
+  const injectedLoreUids: Record<string, number> = {};
+  for (const [k, turnNum] of Object.entries(parentState.injectedLoreUids || {})) {
+    if (turnNum === 0 || (cutoff > 0 && turnNum <= cutoff)) {
+      injectedLoreUids[k] = turnNum;
+    }
+  }
+  const triggeredLoreLog = (parentState.triggeredLoreLog || []).filter(
+    (rec) => rec.constant || rec.turnNum === 0 || (cutoff > 0 && rec.turnNum <= cutoff),
+  );
+  const queriedLoreLog = (parentState.queriedLoreLog || []).filter(
+    (rec) => cutoff > 0 && typeof rec.turnNum === 'number' && rec.turnNum <= cutoff,
+  );
+  const queriedReferencesLog = (parentState.queriedReferencesLog || []).filter(
+    (rec) => cutoff > 0 && typeof rec.turnNum === 'number' && rec.turnNum <= cutoff,
+  );
+  const inheritedTurnCounter = Math.min(parentState.turnCounter || 0, cutoff);
+
+  store.saveConversationHookState(childConversationId, {
+    campaignId: campaign.id,
+    arcNumber: parentBranch.arcNumber,
+    injectedLoreUids,
+    ...(typeof parentState.injectedLoreTokens === 'number' && cutoff > 0
+      ? {
+          injectedLoreTokens:
+            parentState.turnCounter > 0
+              ? Math.round(
+                  parentState.injectedLoreTokens * Math.min(1, cutoff / parentState.turnCounter),
+                )
+              : parentState.injectedLoreTokens,
+        }
+      : {}),
+    triggeredLoreLog,
+    ...(queriedLoreLog.length > 0 ? { queriedLoreLog } : {}),
+    ...(queriedReferencesLog.length > 0 ? { queriedReferencesLog } : {}),
+    turnCounter: inheritedTurnCounter,
+    lastInjectedAt: new Date().toISOString(),
+    ...(childTranscriptPath ? { transcriptPath: childTranscriptPath } : {}),
+    sessionInjected: parentState.sessionInjected ?? true,
+    ...(parentState.sessionAnchored ? { sessionAnchored: true } : {}),
+  });
+}
+
+/**
+ * Build a concise one-shot system notice redirecting a forked conversation's model
+ * from its cloned parent `SessionStart` paths (`branches/<parentId>/state|history`)
+ * to the new branch's own isolated `state/` & `history/` directories.
+ */
+export function buildForkWorkspaceRedirectNotice(params: {
+  store: TavernStore;
+  campaign: CampaignMeta;
+  branch: CampaignBranch;
+}): string {
+  const { store, campaign, branch } = params;
+  const stateDir = branchStateDir(store, campaign.id, branch.id);
+  const panelsDir = branchPanelsDir(store, campaign.id, branch.id);
+  const notesFile = branchDirectorNotesFile(store, campaign.id, branch.id);
+  const historyDir = branchHistoryDir(store, campaign.id, branch.id);
+  return [
+    `[分支路径更新 · 已切换至独立分支「${branch.label}」(\`${branch.id}\`)]`,
+    `- **请立即改用以下本分支专属路径**（开局消息中父分支的旧 \`state/\` 与 \`history/\` 路径已受沙盒隔离保护，切勿继续读写父分支目录）：`,
+    `  - **本分支唯一可写状态区（\`state/\`）**：\`${stateDir}\`（幕后手记 \`${notesFile}\` · 持久化面板目录 \`${panelsDir}\`）`,
+    `  - **本分支只读历史投影（\`history/\`）**：索引 \`${path.join(historyDir, 'index.md')}\` · 单楼 \`${path.join(historyDir, 'floors')}/001.md\` · OOC \`${path.join(historyDir, 'ooc.md')}\``,
+    `  - **工具路由参数**：调用 \`rp_commit_turn\` / \`rp_ext_call\` 时传 \`campaignId: "${campaign.id}", branchId: "${branch.id}"\`。`,
+  ].join('\n');
+}
+
+/**
+ * Directly register a confirmed child Fork conversation under a known `parentBranch`
+ * (e.g. from host-authenticated `parentConversationId` metadata or explicit `/rp fork`),
+ * without guessing identity from transcript text or scanning `brain/*`.
+ */
+export function registerForkBranchFromParent(params: {
+  store: TavernStore;
+  campaign: CampaignMeta;
+  parentBranch: CampaignBranch;
+  conversationId: string;
+  transcriptPath?: string;
+}): { branch: CampaignBranch; created: boolean } {
+  const { store, campaign, parentBranch, conversationId } = params;
+  const branches = store.ensureBranches(campaign.id);
+  const existing = branches.find((b) => b.conversationId === conversationId);
+  if (existing) {
+    if (params.transcriptPath && existing.transcriptPath !== params.transcriptPath) {
+      const updated = store.saveBranch(campaign.id, {
+        ...existing,
+        transcriptPath: params.transcriptPath,
+      });
+      return { branch: updated, created: false };
+    }
+    return { branch: existing, created: false };
+  }
+
+  const resolvedFp = resolveTranscriptPath(params.transcriptPath, conversationId) || params.transcriptPath;
+  const tel = resolvedFp ? readTranscriptTelemetry(resolvedFp, conversationId) : null;
+  const storedArcTurns = store.readArcTurns(campaign.id, parentBranch.arcNumber);
+  const survivingTurns = tel ? projectArcTurnsForTimeline(storedArcTurns, tel.committedRefs) : [];
+  const forkHead = survivingTurns[survivingTurns.length - 1];
+
+  const forkCount = branches.filter((b) => b.kind === 'fork').length + 1;
+  const splitFloor = forkHead?.floor ?? parentBranch.forkedFromFloor ?? 0;
+  const label =
+    splitFloor > 0
+      ? parentBranch.arcNumber > 1
+        ? `🌿 分支 ${forkCount}（自 #${splitFloor} 分叉 · 第 ${parentBranch.arcNumber} 段）`
+        : `🌿 分支 ${forkCount}（自 #${splitFloor} 分叉）`
+      : parentBranch.arcNumber > 1
+        ? `🌿 分支 ${forkCount}（第 ${parentBranch.arcNumber} 段）`
+        : `🌿 分支 ${forkCount}`;
+
+  const forkBranchId = `br_fork_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+  const now = new Date().toISOString();
+  const forkBranch = store.saveBranch(campaign.id, {
+    id: forkBranchId,
+    label,
+    arcNumber: parentBranch.arcNumber,
+    kind: 'fork',
+    parentBranchId: parentBranch.id,
+    ...(forkHead
+      ? { forkedFromTurnId: forkHead.id, forkedFromFloor: forkHead.floor }
+      : parentBranch.forkedFromTurnId
+        ? {
+            forkedFromTurnId: parentBranch.forkedFromTurnId,
+            forkedFromFloor: parentBranch.forkedFromFloor,
+          }
+        : {}),
+    conversationId,
+    ...(resolvedFp ? { transcriptPath: resolvedFp } : {}),
+    compactionCount: parentBranch.compactionCount,
+    createdAt: now,
+    updatedAt: now,
+    ...(forkHead ? { lastSyncedHeadTurnId: forkHead.id } : {}),
+  });
+
+  const seedVars = computeForkSeedVars({
+    store,
+    campaign,
+    parentBranch,
+    storedArcTurns,
+    forkHead,
+  });
+  store.seedForkBranchState(campaign.id, parentBranch.id, forkBranch.id, seedVars);
+  try {
+    writeBranchStateWorkspaceFromVars(store, campaign.id, forkBranch.id, seedVars);
+  } catch {
+    // non-fatal workspace sync
+  }
+  if (survivingTurns.length === 0) {
+    store.saveBranch(campaign.id, { ...forkBranch, initialVars: seedVars });
+  }
+  inheritParentConvHookStateForFork({
+    store,
+    campaign,
+    parentBranch,
+    childConversationId: conversationId,
+    childTranscriptPath: resolvedFp,
+    tel,
+  });
+
+  store.upsertCampaignSession(campaign.id, {
+    conversationId,
+    arcNumber: forkBranch.arcNumber,
+    ...(resolvedFp ? { transcriptPath: resolvedFp } : {}),
+    firstFloor: survivingTurns[0]?.floor ?? null,
+    lastFloor: forkHead?.floor ?? null,
+    committedCount: survivingTurns.length,
+    totalUserTurns: tel?.totalUserTurns ?? 0,
+    isFork: true,
+  });
+
+  return { branch: forkBranch, created: true };
+}
+
+/**
+ * Resolve & register a freshly Forked conversation strictly from host-authenticated
+ * `parentConversationId` / `rootConversationId` metadata (zero transcript-text guessing!).
+ * Guards against subagents spawned from an RP conversation by checking whether a populated
+ * child transcript lacks the parent's cloned `SessionStart` `SYSTEM_MESSAGE`.
+ */
+export function resolveConversationBranchByHostParent(params: {
+  store: TavernStore;
+  conversationId: string;
+  transcriptPath?: string;
+  parentConversationId?: string;
+  rootConversationId?: string;
+  hookState: HookRuntimeState;
+}): { campaign: CampaignMeta; branch: CampaignBranch; isNewlyForked: boolean } | null {
+  const { store, conversationId, transcriptPath, hookState } = params;
+  const convId = (conversationId || '').trim();
+  if (!convId) return null;
+
+  // Already registered -> return directly
+  const existing = resolveOrRegisterConversationBranch({
+    store,
+    conversationId: convId,
+    transcriptPath,
+    hookState,
+    allowFallback: false,
+    allowAutoRegister: false,
+  });
+  if (existing) return existing;
+
+  const candidateParents = [params.parentConversationId, params.rootConversationId]
+    .map((s) => (s || '').trim())
+    .filter((s, idx, arr) => Boolean(s) && s !== convId && arr.indexOf(s) === idx);
+  if (candidateParents.length === 0) return null;
+
+  let parentMatch: { campaign: CampaignMeta; branch: CampaignBranch } | null = null;
+  for (const pid of candidateParents) {
+    const found = resolveOrRegisterConversationBranch({
+      store,
+      conversationId: pid,
+      hookState,
+      allowFallback: false,
+      allowAutoRegister: false,
+    });
+    if (found) {
+      parentMatch = { campaign: found.campaign, branch: found.branch };
+      break;
+    }
+  }
+  if (!parentMatch) return null;
+
+  // Subagent guard: if parent already injected SessionStart, a real UI Fork clones that
+  // SYSTEM_MESSAGE into its transcript, whereas an `invoke_subagent` child starts fresh with
+  // USER_INPUT / PLANNER_RESPONSE and ZERO SessionStart SYSTEM_MESSAGE.
+  const parentConvId = parentMatch.branch.conversationId;
+  const parentConvState = parentConvId
+    ? store.getConversationHookState(parentConvId) || hookState.conversations?.[parentConvId]
+    : undefined;
+  if (parentConvState?.sessionInjected !== false) {
+    const resolvedFp = resolveTranscriptPath(transcriptPath, convId);
+    if (resolvedFp) {
+      const childTel = readTranscriptTelemetry(resolvedFp, convId);
+      if (childTel && childTel.highestStepIndex >= 0 && !childTel.everHadSessionStart) {
+        return null;
+      }
+    }
+  }
+
+  const { branch, created } = registerForkBranchFromParent({
+    store,
+    campaign: parentMatch.campaign,
+    parentBranch: parentMatch.branch,
+    conversationId: convId,
+    transcriptPath,
+  });
+  return {
+    campaign: parentMatch.campaign,
+    branch,
+    isNewlyForked: created,
+  };
 }
 
 function registerForkBranchFromTranscript(params: {
@@ -262,10 +563,14 @@ function registerForkBranchFromTranscript(params: {
     ...(forkHead ? { lastSyncedHeadTurnId: forkHead.id } : {}),
   });
 
-  // Seed starting archive/handoffTail from parentBranch (same arc start!) + varsSnapshot from exact fork point
-  const seedVars = forkHead
-    ? { ...(forkHead.varsSnapshot ?? {}) }
-    : { ...(parentBranch.initialVars ?? store.getCampaignVars(campaign.id, parentBranch.id)) };
+  // Seed starting archive/handoffTail from parentBranch (same arc start!) + exact fork-point vars
+  const seedVars = computeForkSeedVars({
+    store,
+    campaign,
+    parentBranch,
+    storedArcTurns,
+    forkHead,
+  });
   store.seedForkBranchState(campaign.id, parentBranch.id, forkBranch.id, seedVars);
   try {
     writeBranchStateWorkspaceFromVars(store, campaign.id, forkBranch.id, seedVars);
@@ -275,6 +580,14 @@ function registerForkBranchFromTranscript(params: {
   if (survivingTurns.length === 0) {
     store.saveBranch(campaign.id, { ...forkBranch, initialVars: seedVars });
   }
+  inheritParentConvHookStateForFork({
+    store,
+    campaign,
+    parentBranch,
+    childConversationId: conversationId,
+    childTranscriptPath: transcriptPath,
+    tel,
+  });
 
   store.upsertCampaignSession(campaign.id, {
     conversationId,
@@ -387,6 +700,13 @@ export function resolveOrRegisterConversationBranch(params: {
    * coding/editor conversations are NEVER hijacked by AgyTavern.
    */
   allowFallback?: boolean;
+  /**
+   * When false, only looks up already-registered branches and NEVER scans `brain/`
+   * or creates new fork branch records on disk (`branches.json` / `sessions.json`).
+   * Used by `PreToolUse` / `PostToolUse` / `Stop` so tool & post-turn hooks stay
+   * strictly side-effect-free on unbound conversations.
+   */
+  allowAutoRegister?: boolean;
 }): { campaign: CampaignMeta; branch: CampaignBranch; isNewlyForked: boolean } | null {
   const {
     store,
@@ -395,6 +715,7 @@ export function resolveOrRegisterConversationBranch(params: {
     fallbackCampaignId,
     hookState,
     allowFallback = false,
+    allowAutoRegister = true,
   } = params;
   const allCampaigns = store.listCampaigns();
   if (allCampaigns.length === 0) return null;
@@ -414,45 +735,47 @@ export function resolveOrRegisterConversationBranch(params: {
   }
 
   // 2. Freshly Forked (or legacy unregistered) conversation: inspect its transcript header!
-  const resolvedFp = resolveTranscriptPath(transcriptPath, conversationId);
-  if (conversationId && resolvedFp) {
-    const header = parseTranscriptHeaderMeta(resolvedFp);
-    if (header) {
-      const matchedCamp =
-        (header.campaignId ? allCampaigns.find((c) => c.id === header.campaignId) : undefined) ||
-        allCampaigns.find((c) => c.name === header.campaignName) ||
-        (fallbackCampaignId ? allCampaigns.find((c) => c.id === fallbackCampaignId) : undefined);
+  if (allowAutoRegister) {
+    const resolvedFp = resolveTranscriptPath(transcriptPath, conversationId);
+    if (conversationId && resolvedFp) {
+      const header = parseTranscriptHeaderMeta(resolvedFp);
+      if (header) {
+        const matchedCamp =
+          (header.campaignId ? allCampaigns.find((c) => c.id === header.campaignId) : undefined) ||
+          allCampaigns.find((c) => c.name === header.campaignName) ||
+          (fallbackCampaignId ? allCampaigns.find((c) => c.id === fallbackCampaignId) : undefined);
 
-      if (matchedCamp) {
-        // Sync older conversations from brain/ first so legacy root arcs claim main_arc* before newer forks do
-        syncDiscoveredBranchesFromBrain(store, matchedCamp, hookState, params.brainRootOverride);
-        const discovered = store.findBranchByConversation(matchedCamp.id, conversationId);
-        if (discovered) {
-          const synced =
-            transcriptPath && discovered.transcriptPath !== transcriptPath
-              ? store.saveBranch(matchedCamp.id, { ...discovered, transcriptPath })
-              : discovered;
+        if (matchedCamp) {
+          // Sync older conversations from brain/ first so legacy root arcs claim main_arc* before newer forks do
+          syncDiscoveredBranchesFromBrain(store, matchedCamp, hookState, params.brainRootOverride);
+          const discovered = store.findBranchByConversation(matchedCamp.id, conversationId);
+          if (discovered) {
+            const synced =
+              transcriptPath && discovered.transcriptPath !== transcriptPath
+                ? store.saveBranch(matchedCamp.id, { ...discovered, transcriptPath })
+                : discovered;
+            return {
+              campaign: matchedCamp,
+              branch: synced,
+              isNewlyForked: synced.kind === 'fork',
+            };
+          }
+
+          const beforeCount = store.ensureBranches(matchedCamp.id).length;
+          const branch = registerForkBranchFromTranscript({
+            store,
+            campaign: matchedCamp,
+            conversationId,
+            transcriptPath: resolvedFp,
+            header,
+          });
+          const afterCount = store.listBranches(matchedCamp.id).length;
           return {
             campaign: matchedCamp,
-            branch: synced,
-            isNewlyForked: synced.kind === 'fork',
+            branch,
+            isNewlyForked: afterCount > beforeCount && branch.kind === 'fork',
           };
         }
-
-        const beforeCount = store.ensureBranches(matchedCamp.id).length;
-        const branch = registerForkBranchFromTranscript({
-          store,
-          campaign: matchedCamp,
-          conversationId,
-          transcriptPath: resolvedFp,
-          header,
-        });
-        const afterCount = store.listBranches(matchedCamp.id).length;
-        return {
-          campaign: matchedCamp,
-          branch,
-          isNewlyForked: afterCount > beforeCount && branch.kind === 'fork',
-        };
       }
     }
   }

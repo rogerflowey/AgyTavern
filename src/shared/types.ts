@@ -654,6 +654,8 @@ export interface ConversationHookState {
   lastRehydrationAttemptCheckpointStep?: number;
   /** Consecutive rehydration attempts made for `lastRehydrationAttemptCheckpointStep` without the marker landing */
   rehydrationAttemptCount?: number;
+  /** Branch ID for which forked `state/` & `history/` workspace paths have already been announced to the model */
+  forkPathsAnnounced?: string;
 }
 
 export interface HookRuntimeState {

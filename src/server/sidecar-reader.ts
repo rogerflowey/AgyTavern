@@ -93,8 +93,11 @@ export function extractNewConversationId(raw: unknown): string {
   return id;
 }
 
-function extractParentConversationId(meta: unknown): string | undefined {
-  if (!meta || typeof meta !== 'object') return undefined;
+function extractLineageFromMetadata(meta: unknown): {
+  parentConversationId?: string;
+  rootConversationId?: string;
+} {
+  if (!meta || typeof meta !== 'object') return {};
   const root = meta as Record<string, unknown>;
   const resp = (root.response as Record<string, unknown> | undefined) || root;
   const convMeta =
@@ -106,32 +109,47 @@ function extractParentConversationId(meta: unknown): string | undefined {
     (typeof inner.parentConversationId === 'string' && inner.parentConversationId.trim()) ||
     (typeof inner.parent_conversation_id === 'string' && inner.parent_conversation_id.trim()) ||
     '';
-  return parent || undefined;
+  const rootId =
+    (typeof inner.rootConversationId === 'string' && inner.rootConversationId.trim()) ||
+    (typeof inner.root_conversation_id === 'string' && inner.root_conversation_id.trim()) ||
+    '';
+  return {
+    ...(parent ? { parentConversationId: parent } : {}),
+    ...(rootId ? { rootConversationId: rootId } : {}),
+  };
 }
 
 export function createSidecarApiHandlers(
   rt: AppEngineRuntime,
   deps: SidecarHandlerDeps = {},
 ) {
-  const parentConvCache = new Map<string, string>();
+  const lineageCache = new Map<
+    string,
+    { checked: boolean; parentConversationId?: string; rootConversationId?: string }
+  >();
 
-  const resolveParentConvId = (convId: string): string | undefined => {
-    if (!convId) return undefined;
-    if (parentConvCache.has(convId)) {
-      return parentConvCache.get(convId) || undefined;
-    }
-    if (!deps.getConversationMetadata) return undefined;
+  const resolveConvLineage = (
+    convId: string,
+  ): { checked: boolean; parentConversationId?: string; rootConversationId?: string } => {
+    if (!convId) return { checked: false };
+    const cached = lineageCache.get(convId);
+    if (cached) return cached;
+    if (!deps.getConversationMetadata) return { checked: false };
     try {
       const meta = deps.getConversationMetadata(convId);
-      const parent = extractParentConversationId(meta) || '';
-      if (parentConvCache.size >= 256) {
-        const oldest = parentConvCache.keys().next().value;
-        if (oldest !== undefined) parentConvCache.delete(oldest);
+      if (!meta || typeof meta !== 'object') {
+        return { checked: false };
       }
-      parentConvCache.set(convId, parent);
-      return parent || undefined;
+      const lineage = extractLineageFromMetadata(meta);
+      const entry = { checked: true, ...lineage };
+      if (lineageCache.size >= 256) {
+        const oldest = lineageCache.keys().next().value;
+        if (oldest !== undefined) lineageCache.delete(oldest);
+      }
+      lineageCache.set(convId, entry);
+      return entry;
     } catch {
-      return undefined;
+      return { checked: false };
     }
   };
 
@@ -147,11 +165,13 @@ export function createSidecarApiHandlers(
     const alreadyBound = rt.store
       .listCampaigns()
       .some((c) => Boolean(rt.store.findBranchByConversation(c.id, convId)));
-    const parentConversationId = alreadyBound ? undefined : resolveParentConvId(convId);
+    const lineage = alreadyBound ? { checked: false } : resolveConvLineage(convId);
     return {
       host: 'agy-sidecar',
       conversationId: convId,
-      ...(parentConversationId ? { parentConversationId } : {}),
+      ...(lineage.parentConversationId ? { parentConversationId: lineage.parentConversationId } : {}),
+      ...(lineage.rootConversationId ? { rootConversationId: lineage.rootConversationId } : {}),
+      ...(lineage.checked ? { hostParentChecked: true } : {}),
     };
   };
 

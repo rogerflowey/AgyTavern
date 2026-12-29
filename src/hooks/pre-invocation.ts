@@ -28,9 +28,11 @@ import {
 } from '../shared/telemetry.js';
 import {
   buildBranchTreeSummaries,
+  buildForkWorkspaceRedirectNotice,
   formatBranchTreeJumpMarkdown,
   getBranchAncestryTurns,
   reconcileBranchVarsOnRevert,
+  resolveConversationBranchByHostParent,
   resolveOrRegisterConversationBranch,
 } from '../shared/branch-engine.js';
 import {
@@ -55,8 +57,11 @@ import {
 import {
   drainPendingConversationTitleUpdates,
   formatCampaignConversationTitle,
+  getAntigravityConversationMeta,
+  hasConversationServiceEnv,
   requestConversationTitleSync,
 } from '../shared/conversation-title.js';
+import type { CampaignBranch, CampaignMeta, HookRuntimeState } from '../shared/types.js';
 import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
 
 export interface PreInvocationPayload {
@@ -111,6 +116,69 @@ function parseRpStartArgs(
     }
   }
   return { firstAction: trimmed };
+}
+
+/**
+ * Resolve campaign & branch for PreInvocation using host-authenticated metadata FIRST:
+ * 1. Direct lookup on already-registered branches (zero network / zero transcript scan).
+ * 2. When `ANTIGRAVITY_LS_ADDRESS` + `ANTIGRAVITY_CSRF_TOKEN` are available, query
+ *    `ConversationService/GetConversation` for immutable `parentConversationId` /
+ *    `rootConversationId`:
+ *    - If the host confirms no parent -> provably a top-level non-RP conversation -> return `null`
+ *      WITHOUT falling back to transcript scanning!
+ *    - If the host returns a parent/root -> register directly under that parent branch (if bound),
+ *      or return `null` if the parent chain is non-RP.
+ * 3. Only when host ConversationService is unavailable (e.g. offline CLI / unit tests), fall back
+ *    to the strict `SYSTEM_MESSAGE`-only transcript header detector.
+ */
+async function resolveConversationForPreInvocation(params: {
+  store: TavernStore;
+  conversationId?: string;
+  transcriptPath?: string;
+  fallbackCampaignId?: string;
+  hookState: HookRuntimeState;
+}): Promise<{ campaign: CampaignMeta; branch: CampaignBranch; isNewlyForked: boolean } | null> {
+  const { store, conversationId, transcriptPath, fallbackCampaignId, hookState } = params;
+  const direct = resolveOrRegisterConversationBranch({
+    store,
+    conversationId,
+    transcriptPath,
+    fallbackCampaignId,
+    hookState,
+    allowFallback: false,
+    allowAutoRegister: false,
+  });
+  if (direct) return direct;
+
+  const convId = (conversationId || '').trim();
+  if (!convId) return null;
+
+  if (hasConversationServiceEnv()) {
+    const hostMeta = await getAntigravityConversationMeta(convId);
+    if (hostMeta) {
+      if (!hostMeta.parentConversationId && !hostMeta.rootConversationId) {
+        return null;
+      }
+      return resolveConversationBranchByHostParent({
+        store,
+        conversationId: convId,
+        transcriptPath,
+        parentConversationId: hostMeta.parentConversationId,
+        rootConversationId: hostMeta.rootConversationId,
+        hookState,
+      });
+    }
+  }
+
+  return resolveOrRegisterConversationBranch({
+    store,
+    conversationId: convId,
+    transcriptPath,
+    fallbackCampaignId,
+    hookState,
+    allowFallback: false,
+    allowAutoRegister: true,
+  });
 }
 
 export async function runPreInvocation(
@@ -197,12 +265,11 @@ export async function runPreInvocation(
     const rpArgRaw = (
       rpCmdMatch ? rpCmdMatch[2] || '' : cmdInput.replace(/^\/(rp|rp-open)\b\s*/i, '')
     ).trim();
-    const existingBound = resolveOrRegisterConversationBranch({
+    const existingBound = await resolveConversationForPreInvocation({
       store,
       conversationId: payload.conversationId,
       transcriptPath: payload.transcriptPath,
       hookState: state,
-      allowFallback: false,
     });
     const eligibility = inspectTranscriptForStartEligibility(
       payload.transcriptPath,
@@ -387,12 +454,11 @@ export async function runPreInvocation(
   // Strictly allowed ONLY in brand-new empty conversations (or 1-turn rp-director standby wakeups).
   const rpStartMatch = cmdInput.match(/^\/rp-start(?:\s+([\s\S]*))?$/i);
   if (rpStartMatch) {
-    const existingBound = resolveOrRegisterConversationBranch({
+    const existingBound = await resolveConversationForPreInvocation({
       store,
       conversationId: payload.conversationId,
       transcriptPath: payload.transcriptPath,
       hookState: state,
-      allowFallback: false,
     });
     if (existingBound) {
       return {
@@ -494,13 +560,12 @@ export async function runPreInvocation(
   const freshState = startupInjectSteps.length > 0 ? store.getHookState() : state;
 
   // Resolve exact campaign + branch for THIS conversation (strictly NO fallback onto unrelated chats!)
-  const resolved = resolveOrRegisterConversationBranch({
+  const resolved = await resolveConversationForPreInvocation({
     store,
     conversationId: payload.conversationId,
     transcriptPath: payload.transcriptPath,
     fallbackCampaignId: cfg.activeCampaignId,
     hookState: freshState,
-    allowFallback: false,
   });
   if (!resolved) return {};
 
@@ -682,15 +747,17 @@ export async function runPreInvocation(
     .filter((w): w is NonNullable<typeof w> => w !== null);
 
   const convId = payload.conversationId || 'default';
-  const convState = freshState.conversations[convId] || {
-    campaignId: campaign.id,
-    arcNumber: branch.arcNumber,
-    injectedLoreUids: {},
-    triggeredLoreLog: [],
-    turnCounter: 0,
-    lastInjectedAt: new Date().toISOString(),
-    ...(payload.transcriptPath ? { transcriptPath: payload.transcriptPath } : {}),
-  };
+  const convState =
+    (payload.conversationId ? store.getConversationHookState(payload.conversationId) : null) ||
+    freshState.conversations[convId] || {
+      campaignId: campaign.id,
+      arcNumber: branch.arcNumber,
+      injectedLoreUids: {},
+      triggeredLoreLog: [],
+      turnCounter: 0,
+      lastInjectedAt: new Date().toISOString(),
+      ...(payload.transcriptPath ? { transcriptPath: payload.transcriptPath } : {}),
+    };
 
   let liveTelemetry = readTranscriptTelemetry(
     payload.transcriptPath || branch.transcriptPath || convState.transcriptPath,
@@ -1321,6 +1388,14 @@ export async function runPreInvocation(
       existingLog.push({ ...rec, turnNum: convState.turnCounter });
     }
   }
+  let forkPathRedirectText = '';
+  if (branch.kind === 'fork' && convState.forkPathsAnnounced !== branch.id) {
+    if (rehydrationSteps.length === 0 && startupInjectSteps.length === 0) {
+      forkPathRedirectText = buildForkWorkspaceRedirectNotice({ store, campaign, branch });
+    }
+    convState.forkPathsAnnounced = branch.id;
+  }
+
   convState.triggeredLoreLog = existingLog;
   freshState.conversations[convId] = convState;
   store.saveConversationHookState(convId, convState);
@@ -1334,8 +1409,9 @@ export async function runPreInvocation(
     });
   }
 
+  const combinedTailText = [forkPathRedirectText, tail.text.trim()].filter(Boolean).join('\n\n');
   if (
-    !tail.text.trim() &&
+    !combinedTailText &&
     rehydrationSteps.length === 0 &&
     startupInjectSteps.length === 0 &&
     extSlashSteps.length === 0
@@ -1347,8 +1423,8 @@ export async function runPreInvocation(
     ...rehydrationSteps,
     ...extSlashSteps,
   ];
-  if (tail.text.trim()) {
-    for (const chunk of splitIntoHookChunks(tail.text)) {
+  if (combinedTailText) {
+    for (const chunk of splitIntoHookChunks(combinedTailText)) {
       injectSteps.push({ systemMessage: { systemMessage: chunk } });
     }
   }
