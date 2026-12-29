@@ -37,6 +37,7 @@ import {
   readPersistedPanelsFromVars,
 } from './panel-ledger.js';
 import {
+  formatHudInlineSummary,
   formatLiveHudForRehydration,
   readLiveHudFromVars,
 } from './hud-state.js';
@@ -280,11 +281,10 @@ function formatTailTurnStatusAndTags(t: HandoffTailTurn): string[] {
     );
   }
   if (t.hud && Object.keys(t.hud).length > 0) {
-    lines.push(
-      `- **实时状态 (HUD)**：${Object.entries(t.hud)
-        .map(([k, v]) => `${k}=${v}`)
-        .join(' | ')}`,
-    );
+    const hudSummary = formatHudInlineSummary(t.hud);
+    if (hudSummary) {
+      lines.push(`- **实时状态 (HUD)**：${hudSummary}`);
+    }
   }
   return lines;
 }
@@ -623,7 +623,7 @@ export function buildSessionStartSections(params: {
     [
       '【当前输出通道：主对话框逐字流式（最高优先级，覆盖旧酒馆 XML/JSON 标签要求）】',
       '- 正文模式：直接在主对话框流式输出纯净自然排版正文；严禁 `<game>` / `<options>` / `<comment>` 等旧 XML 标签、严禁正文末尾提前写 `✦`、严禁输出“本轮正文已完成/以下提交元数据”等预告语。',
-      '- 状态与提交：高频数值增量传 `rp_commit_turn.hud`（面板 `{{hud.<key>}}` 自动联动）；低频 `state/` 结构文件优先在**动笔写正文前**静默 `write_file`/`edit_file`。正文写完后立即在同一次响应内调用 `mcp_agy-tavern_agy-tavern_rp_commit_turn`（`rp_commit_turn`，勿传 `game`），提交后自动结束（未自动结束时仅输出单个 `✦`）。',
+      '- 状态与提交：高频数据增量传 `rp_commit_turn.hud`（通用 JSON 对象，RFC 7396 合并，前端不硬渲染，由 `state/panels/*.md` 内 Liquid 模板自由引用 `{{ hud.* }}`）；低频 `state/` 结构文件优先在**动笔写正文前**静默 `write_file`/`edit_file`（`display: "inline"` 写极简每楼 HUD，`display: "sheet"` 写完整档案/人物卡）。正文写完后立即在同一次响应内调用 `mcp_agy-tavern_agy-tavern_rp_commit_turn`（`rp_commit_turn`，勿传 `game`），提交后自动结束（未自动结束时仅输出单个 `✦`）。',
       '- OOC 模式（`/ooc ...` 或持久 OOC）：直接自然回复讨论，不推进正文，不调用 `rp_commit_turn`。',
     ].join('\n'),
   );
@@ -640,7 +640,7 @@ export function buildSessionStartSections(params: {
           ]
         : []),
       `- **本分支历史投影（只读）**：索引 \`${workspacePaths.historyIndexFile}\` · 单楼 \`${workspacePaths.historyFloorsDir}/001.md\` · OOC \`${workspacePaths.historyOocFile}\``,
-      `- **本分支唯一可写状态区（\`state/\`）**：\`${workspacePaths.stateDir}\`（幕后手记 \`director-notes.md\` · 持久化面板 \`panels/<key>.md\` · 可选演草 \`notes/*.md\`）`,
+      `- **本分支唯一可写状态区（\`state/\`）**：\`${workspacePaths.stateDir}\`（实时状态数据 \`hud.json\` · Liquid 面板与完整档案 \`panels/<key>.md\` · 幕后手记 \`director-notes.md\` · 可选演草 \`notes/*.md\`）`,
       ...(() => {
         const clearance = readBranchClearanceFromVars(campaignVars);
         const vaults = discoverReferenceGateVaults(workspacePaths.refsDir, clearance);
@@ -761,7 +761,9 @@ export function buildSessionStartSections(params: {
 
   const liveHud = readLiveHudFromVars(campaignVars);
   if (Object.keys(liveHud).length > 0) {
-    const renderedHud = formatLiveHudForRehydration(liveHud);
+    const renderedHud = formatLiveHudForRehydration(liveHud, {
+      hudFile: workspacePaths?.hudFile,
+    });
     if (renderedHud) {
       sections.push(renderedHud);
     }
@@ -771,7 +773,7 @@ export function buildSessionStartSections(params: {
   if (persistedPanels.length > 0) {
     const renderedPersisted = formatPersistedPanelsForRehydration(
       persistedPanels,
-      18000,
+      0,
       workspacePaths
         ? {
             panelsDir: workspacePaths.panelsDir,
@@ -1473,7 +1475,7 @@ export function buildPostCheckpointRehydrationSections(params: {
               ? '（注：为适配宿主 Hook 单次体积上限，本次重注已自动精简较早尾部原文或超长静态段落。）'
               : ''
           }`
-        : `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。以下为一次性原样重注的完整静态设定（角色卡、预设规范、常驻世界书、持久化状态面板与导演幕后手记）与${tailSummaryText}，请与上方 \`<CONTEXT_SUMMARY>\` 中的态势简报及已涉及设定条目索引无缝衔接。更早楼层原句、未展开世界书词条、参考书库或已折叠面板均完整保存在磁盘，不确定细节时鼓励落笔前直接 \`read_file\` 或调 \`rp_search_lore\` / \`rp_recall_floors\` 查证。${
+        : `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。以下为一次性原样重注的完整静态设定（角色卡、预设规范、常驻世界书、实时状态数据与导演幕后手记）与${tailSummaryText}，请与上方 \`<CONTEXT_SUMMARY>\` 中的态势简报及已涉及设定条目索引无缝衔接。更早楼层原句、未展开世界书词条、参考书库与完整角色档案均完整保存在磁盘，不确定细节时鼓励落笔前直接 \`read_file\` / \`grep_search\` 或调 \`rp_search_lore\` / \`rp_recall_floors\` 查证。${
             wasTrimmed
               ? '（注：为适配宿主 Hook 单次体积上限，本次重注已自动精简较早尾部原文或超长静态段落。）'
               : ''

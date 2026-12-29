@@ -44,8 +44,9 @@ interface TurnBarTurn {
     summary?: string;
   };
   tags?: Record<string, string>;
-  hud?: Record<string, string>;
+  hud?: Record<string, unknown>;
   panels?: StoryPanel[];
+  updatedSheets?: Array<{ key: string; title: string }>;
   starred?: boolean;
   starNote?: string;
   branchId?: string;
@@ -68,6 +69,8 @@ interface TurnBarPayload {
   revisionNumber?: number;
   outputMode: 'chat_inline' | 'side_panel';
   cgMode?: 'off' | 'suggest' | 'auto';
+  sheetCount?: number;
+  totalPersistedCount?: number;
   estimatedArcTokens: number;
   warnTokenK: number;
   cacheHitRatePct: number | null;
@@ -78,7 +81,7 @@ interface TurnBarPayload {
   resolvedCss?: ResolvedCustomCssPayload;
 }
 
-type DrawerTab = 'campaign' | 'preset' | 'lore' | 'vars' | 'io';
+type DrawerTab = 'sheets' | 'campaign' | 'preset' | 'lore' | 'vars' | 'io';
 
 const root = document.getElementById('root')!;
 const app = new App({ name: 'AgyTavern-TurnBar', version: UI_CLIENT_VERSION }, {});
@@ -99,9 +102,12 @@ let spliceDirDraft = '';
 
 // Collapsible control drawer state (lazy-loaded via rp_app_dispatch('get_state'))
 let drawerOpen = false;
-let drawerTab: DrawerTab = 'campaign';
+let drawerTab: DrawerTab = 'sheets';
 let drawerLoading = false;
 let studioState: StudioState | null = null;
+let selectedDrawerSheetKey = '';
+let sheetDrawerQuery = '';
+let showHudJsonInDrawer = false;
 let authorsNoteDraft = '';
 let authorsNoteDirty = false;
 let varsDraft = '{}';
@@ -195,7 +201,11 @@ function applyStudioStateFromSc(sc: Record<string, unknown> | undefined) {
     authorsNoteDraft = camp.authorsNote || '';
   }
   if (!varsDirty) {
-    varsDraft = JSON.stringify(studioState.campaignVars || {}, null, 2);
+    const visibleVars: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(studioState.campaignVars || {})) {
+      if (!k.startsWith('_')) visibleVars[k] = v;
+    }
+    varsDraft = JSON.stringify(visibleVars, null, 2);
     varsErr = '';
   }
   // Sync latest turn's cgAssets/starred if updated asynchronously (e.g. finished CG)
@@ -563,6 +573,7 @@ function renderControlDrawer(): HTMLElement {
   const head = el('div', 'tb-drawer-head');
   const tabs = el('div', 'tb-tabs');
   const tabDefs: Array<[DrawerTab, string]> = [
+    ['sheets', '📋 档案'],
     ['campaign', '剧目'],
     ['preset', '预设'],
     ['lore', '世界书 & 扩展'],
@@ -620,6 +631,117 @@ function renderControlDrawer(): HTMLElement {
   }
 
   const camp = studioState.activeCampaign;
+
+  // TAB 0: Full Sheets & Dossier viewer (lazy-loaded, 0 inline height when closed)
+  if (drawerTab === 'sheets') {
+    body.classList.add('is-sheets');
+    const sheets = [
+      ...(studioState.sheets || []).filter((s) => s.display !== 'inline'),
+      ...(studioState.sheets || []).filter((s) => s.display === 'inline'),
+    ];
+
+    const searchRow = el('div', 'tb-row');
+    const sInp = el('input', 'tb-note-input');
+    sInp.type = 'text';
+    sInp.value = sheetDrawerQuery;
+    sInp.placeholder = '搜索全部档案（技能、法术、装备、NPC…）';
+    const hudBtn = el('button', showHudJsonInDrawer ? 'tb-btn on' : 'tb-btn', '{ } HUD');
+    hudBtn.type = 'button';
+    hudBtn.title = '查看实时 state/hud.json 数据';
+    hudBtn.addEventListener('click', () => {
+      showHudJsonInDrawer = !showHudJsonInDrawer;
+      render();
+    });
+    searchRow.append(sInp, hudBtn);
+    body.appendChild(searchRow);
+
+    if (showHudJsonInDrawer) {
+      const pre = el('pre', 'tb-hud-pre', JSON.stringify(studioState.liveHud || {}, null, 2));
+      body.appendChild(pre);
+    }
+
+    const sheetsDynamicBox = el('div', 'tb-sheet-view');
+    const renderSheetsDynamic = () => {
+      sheetsDynamicBox.replaceChildren();
+      const q = sheetDrawerQuery.trim().toLowerCase();
+      if (sheets.length === 0) {
+        sheetsDynamicBox.appendChild(
+          el(
+            'div',
+            'tb-muted',
+            '当前分支暂无持久化档案或 Liquid HUD 模板（位于 state/panels/*.md）。',
+          ),
+        );
+        return;
+      }
+
+      const matchedSheets = q
+        ? sheets.filter(
+            (s) =>
+              s.title.toLowerCase().includes(q) || s.renderedContent.toLowerCase().includes(q),
+          )
+        : sheets;
+
+      const pills = el('div', 'tb-row');
+      for (const s of matchedSheets) {
+        const isSel =
+          selectedDrawerSheetKey === s.key ||
+          (!matchedSheets.some((x) => x.key === selectedDrawerSheetKey) &&
+            matchedSheets[0]?.key === s.key);
+        const label =
+          s.display === 'inline'
+            ? `${s.title} [inline]`
+            : typeof s.updatedFloor === 'number'
+              ? `${s.title} (#${s.updatedFloor})`
+              : s.title;
+        const pBtn = el('button', isSel ? 'tb-btn on' : 'tb-btn', label);
+        pBtn.type = 'button';
+        pBtn.addEventListener('click', () => {
+          selectedDrawerSheetKey = s.key;
+          renderSheetsDynamic();
+        });
+        pills.appendChild(pBtn);
+      }
+      sheetsDynamicBox.appendChild(pills);
+
+      const cur =
+        matchedSheets.find((s) => s.key === selectedDrawerSheetKey) || matchedSheets[0] || null;
+      if (!cur) {
+        sheetsDynamicBox.appendChild(
+          el('div', 'tb-muted', `未在档案中匹配到「${sheetDrawerQuery.trim()}」。`),
+        );
+        return;
+      }
+
+      const contentBox = el('div', 'tb-sheet-body');
+      if (q) {
+        const matchingLines = cur.renderedContent
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l && l.toLowerCase().includes(q));
+        if (matchingLines.length > 0) {
+          const hitBox = el('div', 'tb-note-row');
+          hitBox.appendChild(
+            el(
+              'span',
+              'tb-note-text',
+              `🔍 本档案命中 ${matchingLines.length} 行：${matchingLines.slice(0, 2).join(' ｜ ').slice(0, 140)}`,
+            ),
+          );
+          sheetsDynamicBox.appendChild(hitBox);
+        }
+      }
+      renderRichContentInto(contentBox, cur.renderedContent);
+      sheetsDynamicBox.appendChild(contentBox);
+    };
+
+    sInp.addEventListener('input', () => {
+      sheetDrawerQuery = sInp.value;
+      renderSheetsDynamic();
+    });
+    renderSheetsDynamic();
+    body.appendChild(sheetsDynamicBox);
+  }
 
   // TAB 1: Campaign (Mode, Persona, Author's Note, Branches)
   if (drawerTab === 'campaign') {
@@ -924,7 +1046,14 @@ function renderControlDrawer(): HTMLElement {
         }
         varsErr = '';
         varsDirty = false;
-        void runCampaignMutation({ action: 'update_vars', vars: parsed }, '已保存状态变量');
+        const preservedInternal: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(studioState?.campaignVars || {})) {
+          if (k.startsWith('_')) preservedInternal[k] = v;
+        }
+        void runCampaignMutation(
+          { action: 'update_vars', vars: { ...preservedInternal, ...parsed } },
+          '已保存状态变量',
+        );
       } catch (e) {
         varsErr = `JSON 语法错误：${e instanceof Error ? e.message : String(e)}`;
         render();
@@ -1142,20 +1271,67 @@ function render() {
   });
   actions.appendChild(starBtn);
 
-  const drawerBtn = el('button', drawerOpen ? 'tb-btn on' : 'tb-btn', '⚙');
+  const sheetsCountBadge =
+    typeof payload.sheetCount === 'number' && payload.sheetCount > 0
+      ? ` ${payload.sheetCount}`
+      : typeof payload.totalPersistedCount === 'number' && payload.totalPersistedCount > 0
+        ? ` ${payload.totalPersistedCount}`
+        : '';
+  const sheetsBtn = el(
+    'button',
+    drawerOpen && drawerTab === 'sheets' ? 'tb-btn on' : 'tb-btn',
+    `📋 档案${sheetsCountBadge}`,
+  );
+  sheetsBtn.type = 'button';
+  sheetsBtn.title = '展开查阅完整角色卡、装备、队友档案与实时 hud.json（平时零占用）';
+  sheetsBtn.addEventListener('click', () => {
+    if (drawerOpen && drawerTab === 'sheets') {
+      drawerOpen = false;
+    } else {
+      drawerOpen = true;
+      drawerTab = 'sheets';
+      void loadDrawerState(false);
+    }
+    render();
+  });
+  actions.appendChild(sheetsBtn);
+
+  const drawerBtn = el('button', drawerOpen && drawerTab !== 'sheets' ? 'tb-btn on' : 'tb-btn', '⚙');
   drawerBtn.type = 'button';
   drawerBtn.title = '展开剧目控制面板（模式、预设、世界书、扩展、变量、检索与导出）';
   drawerBtn.addEventListener('click', () => {
-    drawerOpen = !drawerOpen;
-    render();
-    if (drawerOpen) {
+    if (drawerOpen && drawerTab !== 'sheets') {
+      drawerOpen = false;
+    } else {
+      drawerOpen = true;
+      if (drawerTab === 'sheets') drawerTab = 'campaign';
       void loadDrawerState(false);
     }
+    render();
   });
   actions.appendChild(drawerBtn);
 
   head.appendChild(actions);
   wrap.appendChild(head);
+
+  // Compact 1-line notification ONLY when a persistent sheet (`display: "sheet"`) was updated on this floor
+  if (turn.updatedSheets && turn.updatedSheets.length > 0) {
+    const upRow = el('div', 'tb-note-row');
+    upRow.appendChild(el('span', '', '📋 本轮更新档案：'));
+    for (const us of turn.updatedSheets) {
+      const chip = el('button', 'tb-btn', `${us.title} →`);
+      chip.type = 'button';
+      chip.addEventListener('click', () => {
+        selectedDrawerSheetKey = us.key;
+        drawerTab = 'sheets';
+        drawerOpen = true;
+        render();
+        void loadDrawerState(false);
+      });
+      upRow.appendChild(chip);
+    }
+    wrap.appendChild(upRow);
+  }
 
   // Full-floor rewrite bar
   if (rewritingOpen) {

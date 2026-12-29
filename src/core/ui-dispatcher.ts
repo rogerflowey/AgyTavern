@@ -15,6 +15,19 @@ import {
   writeBranchStateWorkspaceFromVars,
 } from '../shared/branch-workspace.js';
 import {
+  PERSISTED_PANELS_VAR_KEY,
+  readPersistedPanelsFromVars,
+  resolvePanelDisplayMode,
+  sortPersistedPanels,
+} from '../shared/panel-ledger.js';
+import {
+  applyHudPatch,
+  interpolatePanelsWithHud,
+  LIVE_HUD_VAR_KEY,
+  normalizeHudPatchInput,
+  readLiveHudFromVars,
+} from '../shared/hud-state.js';
+import {
   enqueueConversationTitleUpdate,
   formatCampaignConversationTitle,
 } from '../shared/conversation-title.js';
@@ -623,6 +636,266 @@ export async function handleUiDispatch(
         const presetId = String(args.presetId || '').trim();
         if (!presetId) throw new Error('presetId 不能为空');
         store.deletePreset(presetId);
+      } else if (subAction === 'save_sheet') {
+        const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(
+          store,
+          args,
+          sessionCtx,
+        );
+        const rawKey = String(args.key || '').trim();
+        const title = String(args.title || '').trim();
+        const content = String(args.content || '').replace(/\r\n/g, '\n').trim();
+        if (!title) throw new Error('档案标题不能为空');
+        if (!content) throw new Error('档案内容不能为空');
+        const key = sanitizeId(rawKey || title, 'sheet');
+        const display: 'inline' | 'sheet' = args.display === 'inline' ? 'inline' : 'sheet';
+        const category =
+          typeof args.category === 'string' && args.category.trim()
+            ? args.category.trim()
+            : undefined;
+        const orderNum = toFiniteNumber(args.order);
+        const prevVars = store.getCampaignVars(camp.id, activeBranch?.id);
+        const existing = readPersistedPanelsFromVars(prevVars);
+        const prevRec = existing.find((p) => p.key === key);
+        const anc = activeBranch
+          ? getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch })
+          : null;
+        const curHead = anc ? anc.currentArcTurns[anc.currentArcTurns.length - 1] : undefined;
+        const nextRec = {
+          key,
+          title,
+          content,
+          display,
+          collapsible: args.collapsible !== false,
+          defaultCollapsed:
+            typeof args.defaultCollapsed === 'boolean'
+              ? args.defaultCollapsed
+              : prevRec?.defaultCollapsed ?? false,
+          ...(category ? { category } : {}),
+          ...(orderNum !== undefined ? { order: orderNum } : {}),
+          ...(prevRec?.priority ? { priority: prevRec.priority } : {}),
+          ...(curHead ? { updatedFloor: curHead.floor } : prevRec?.updatedFloor !== undefined ? { updatedFloor: prevRec.updatedFloor } : {}),
+        };
+        const nextPanels = sortPersistedPanels([
+          ...existing.filter((p) => p.key !== key),
+          nextRec,
+        ]);
+        const nextVars = store.mergeCampaignVars(
+          camp.id,
+          { [PERSISTED_PANELS_VAR_KEY]: nextPanels },
+          activeBranch?.id,
+        );
+        if (activeBranch) {
+          try {
+            writeBranchStateWorkspaceFromVars(store, camp.id, activeBranch.id, nextVars);
+          } catch {
+            // non-fatal workspace sync
+          }
+          if (curHead) {
+            const liveHud = readLiveHudFromVars(nextVars);
+            const persistedKeySet = new Set([
+              ...existing.map((p) => p.key),
+              ...nextPanels.map((p) => p.key),
+            ]);
+            const ephemeral = (curHead.panels || []).filter(
+              (p) => !p.key || !persistedKeySet.has(p.key),
+            );
+            const inlinePanels = interpolatePanelsWithHud(
+              [
+                ...nextPanels
+                  .filter((p) => resolvePanelDisplayMode(p) === 'inline')
+                  .map((p) => ({
+                    key: p.key,
+                    title: p.title,
+                    content: p.content,
+                    display: 'inline' as const,
+                    collapsible: p.collapsible,
+                    defaultCollapsed: p.defaultCollapsed,
+                  })),
+                ...ephemeral,
+              ],
+              liveHud,
+              { floor: curHead.floor, arc: curHead.arc },
+            );
+            store.updateTurnContent(camp.id, curHead.id, {
+              panels: inlinePanels,
+              varsSnapshot: { ...nextVars },
+            });
+            store.saveBranch(camp.id, {
+              ...activeBranch,
+              lastSyncedHeadTurnId: curHead.id,
+              lastVarsWriteUserTurns: undefined,
+              lastVarsWriteAt: undefined,
+            });
+          } else {
+            store.saveBranch(camp.id, {
+              ...activeBranch,
+              initialVars: { ...nextVars },
+              lastSyncedHeadTurnId: '__root__',
+              lastVarsWriteUserTurns: undefined,
+              lastVarsWriteAt: undefined,
+            });
+          }
+        }
+        invalidateDataWarningsCache(rt);
+        const state = buildState({
+          campaignId: camp.id,
+          ...(activeBranch?.id ? { branchId: activeBranch.id } : {}),
+        });
+        return {
+          content: [{ type: 'text', text: `saved_sheet:${key}` }],
+          structuredContent: {
+            ...state,
+            toast: `已保存档案「${title}」`,
+          },
+        };
+      } else if (subAction === 'delete_sheet') {
+        const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(
+          store,
+          args,
+          sessionCtx,
+        );
+        const key = String(args.key || '').trim();
+        if (!key) throw new Error('档案 key 不能为空');
+        const prevVars = store.getCampaignVars(camp.id, activeBranch?.id);
+        const existing = readPersistedPanelsFromVars(prevVars);
+        const removed = existing.find((p) => p.key === key);
+        const nextPanels = existing.filter((p) => p.key !== key);
+        const nextVars = store.mergeCampaignVars(
+          camp.id,
+          { [PERSISTED_PANELS_VAR_KEY]: nextPanels.length > 0 ? nextPanels : null },
+          activeBranch?.id,
+        );
+        if (activeBranch) {
+          try {
+            writeBranchStateWorkspaceFromVars(store, camp.id, activeBranch.id, nextVars);
+          } catch {
+            // non-fatal workspace sync
+          }
+          const anc = getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch });
+          const curHead = anc.currentArcTurns[anc.currentArcTurns.length - 1];
+          if (curHead) {
+            const nextTurnPanels = (curHead.panels || []).filter((p) => p.key !== key);
+            store.updateTurnContent(camp.id, curHead.id, {
+              panels: nextTurnPanels,
+              varsSnapshot: { ...nextVars },
+            });
+            store.saveBranch(camp.id, {
+              ...activeBranch,
+              lastSyncedHeadTurnId: curHead.id,
+              lastVarsWriteUserTurns: undefined,
+              lastVarsWriteAt: undefined,
+            });
+          } else {
+            store.saveBranch(camp.id, {
+              ...activeBranch,
+              initialVars: { ...nextVars },
+              lastSyncedHeadTurnId: '__root__',
+              lastVarsWriteUserTurns: undefined,
+              lastVarsWriteAt: undefined,
+            });
+          }
+        }
+        invalidateDataWarningsCache(rt);
+        const state = buildState({
+          campaignId: camp.id,
+          ...(activeBranch?.id ? { branchId: activeBranch.id } : {}),
+        });
+        return {
+          content: [{ type: 'text', text: `deleted_sheet:${key}` }],
+          structuredContent: {
+            ...state,
+            toast: `已删除档案「${removed?.title || key}」`,
+          },
+        };
+      } else if (subAction === 'save_hud') {
+        const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(
+          store,
+          args,
+          sessionCtx,
+        );
+        const prevVars = store.getCampaignVars(camp.id, activeBranch?.id);
+        let nextHud: Record<string, unknown>;
+        if (args.patch !== undefined) {
+          const parsed = normalizeHudPatchInput(args.patch);
+          nextHud = parsed.hasInput
+            ? applyHudPatch(readLiveHudFromVars(prevVars), parsed.patch).nextHud
+            : readLiveHudFromVars(prevVars);
+        } else {
+          if (!args.hud || typeof args.hud !== 'object' || Array.isArray(args.hud)) {
+            throw new Error('hud 必须是 JSON 对象（{ ... }）');
+          }
+          nextHud = readLiveHudFromVars({ [LIVE_HUD_VAR_KEY]: args.hud });
+        }
+        const nextVars = store.mergeCampaignVars(
+          camp.id,
+          { [LIVE_HUD_VAR_KEY]: Object.keys(nextHud).length > 0 ? nextHud : null },
+          activeBranch?.id,
+        );
+        if (activeBranch) {
+          try {
+            writeBranchStateWorkspaceFromVars(store, camp.id, activeBranch.id, nextVars);
+          } catch {
+            // non-fatal workspace sync
+          }
+          const anc = getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch });
+          const curHead = anc.currentArcTurns[anc.currentArcTurns.length - 1];
+          if (curHead) {
+            const persisted = readPersistedPanelsFromVars(nextVars);
+            const persistedKeySet = new Set(persisted.map((p) => p.key));
+            const ephemeral = (curHead.panels || []).filter(
+              (p) => !p.key || !persistedKeySet.has(p.key),
+            );
+            const inlinePanels = interpolatePanelsWithHud(
+              [
+                ...persisted
+                  .filter((p) => resolvePanelDisplayMode(p) === 'inline')
+                  .map((p) => ({
+                    key: p.key,
+                    title: p.title,
+                    content: p.content,
+                    display: 'inline' as const,
+                    collapsible: p.collapsible,
+                    defaultCollapsed: p.defaultCollapsed,
+                  })),
+                ...ephemeral,
+              ],
+              nextHud,
+              { floor: curHead.floor, arc: curHead.arc },
+            );
+            store.updateTurnContent(camp.id, curHead.id, {
+              hud: nextHud,
+              panels: inlinePanels,
+              varsSnapshot: { ...nextVars },
+            });
+            store.saveBranch(camp.id, {
+              ...activeBranch,
+              lastSyncedHeadTurnId: curHead.id,
+              lastVarsWriteUserTurns: undefined,
+              lastVarsWriteAt: undefined,
+            });
+          } else {
+            store.saveBranch(camp.id, {
+              ...activeBranch,
+              initialVars: { ...nextVars },
+              lastSyncedHeadTurnId: '__root__',
+              lastVarsWriteUserTurns: undefined,
+              lastVarsWriteAt: undefined,
+            });
+          }
+        }
+        invalidateDataWarningsCache(rt);
+        const state = buildState({
+          campaignId: camp.id,
+          ...(activeBranch?.id ? { branchId: activeBranch.id } : {}),
+        });
+        return {
+          content: [{ type: 'text', text: 'saved_hud' }],
+          structuredContent: {
+            ...state,
+            toast: '已更新实时状态数据（hud.json）',
+          },
+        };
       } else if (subAction === 'update_vars') {
         const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(
           store,

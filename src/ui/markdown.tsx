@@ -179,6 +179,7 @@ export const RpMarkdown: React.FC<{
   const blocks: React.ReactNode[] = [];
   let i = 0;
   let bIdx = 0;
+  let headingIdx = 0;
 
   while (i < lines.length) {
     const line = lines[i];
@@ -259,8 +260,13 @@ export const RpMarkdown: React.FC<{
     const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
     if (hMatch) {
       const level = hMatch[1].length;
+      const hAttr = level <= 3 ? headingIdx++ : undefined;
       blocks.push(
-        <div key={`b${bIdx++}`} className={`rp-h rp-h${level}`}>
+        <div
+          key={`b${bIdx++}`}
+          className={`rp-h rp-h${level}`}
+          data-sheet-heading-idx={hAttr}
+        >
           {renderInline(hMatch[2], `h${bIdx}`, 0, highlightQuery)}
         </div>,
       );

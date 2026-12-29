@@ -517,11 +517,12 @@ describe('Agent-Native rp-director: dynamic sandbox, branch workspace, history p
       expect((sessionsTool?._meta as Record<string, unknown> | undefined)?.['antigravity/alwaysLoad']).toBeUndefined();
 
       // ---- Turn 1: Director writes state/ files directly, then calls slim rp_commit_turn ----
+      // Inline HUD panel (`display: "inline"`) renders inside turn.panels; default `sheet` panels live in the Sheets workbench!
       fs.writeFileSync(
         path.join(panelsDir, 'character_ledger.md'),
         [
           '---json',
-          JSON.stringify({ title: '📋 人物与船员账本', collapsible: true, defaultCollapsed: false, priority: 'core' }, null, 2),
+          JSON.stringify({ title: '📋 人物与船员账本', display: 'inline', collapsible: true, defaultCollapsed: false, priority: 'core' }, null, 2),
           '---',
           '### 船员状态',
           '- **舰长**：HP 24/24 · 状态正常',
@@ -529,7 +530,7 @@ describe('Agent-Native rp-director: dynamic sandbox, branch workspace, history p
         ].join('\n'),
         'utf8',
       );
-      // Plain heading markdown without frontmatter (forgiving parser!)
+      // Plain heading markdown without frontmatter defaults to `display: "sheet"` (never spams inline turn.panels!)
       fs.writeFileSync(
         path.join(panelsDir, 'active_quest.md'),
         '# 🛰️ 临时支线：核查货舱\n- 检查三号集装箱封条\n',
@@ -570,14 +571,29 @@ describe('Agent-Native rp-director: dynamic sandbox, branch workspace, history p
         },
       });
       expect(res1.isError).toBeFalsy();
-      const sc1 = res1.structuredContent as { turnBar: { turn: { id: string; floor: number; panels: Array<{ key?: string; title: string; content: string }> } } };
+      const sc1 = res1.structuredContent as {
+        turnBar: {
+          sheetCount?: number;
+          turn: {
+            id: string;
+            floor: number;
+            panels: Array<{ key?: string; title: string; content: string }>;
+            updatedSheets?: Array<{ key: string; title: string }>;
+          };
+        };
+      };
       const turn1Id = sc1.turnBar.turn.id;
       expect(sc1.turnBar.turn.floor).toBe(1);
+      // Only `display: "inline"` persisted panels + ephemeral turn panels appear inline!
       expect(sc1.turnBar.turn.panels.map((p) => p.title)).toEqual([
-        '🛰️ 临时支线：核查货舱',
         '📋 人物与船员账本',
         '本轮一次性检定',
       ]);
+      // `display: "sheet"` panel (default) stays out of inline panels and emits a lightweight `updatedSheets` chip
+      expect(sc1.turnBar.turn.updatedSheets).toEqual([
+        { key: 'active_quest', title: '🛰️ 临时支线：核查货舱' },
+      ]);
+      expect(sc1.turnBar.sheetCount).toBe(1);
 
       // Verify vars.json & history/ projection after Turn 1
       const varsAfter1 = store.getCampaignVars(campA.id, branchId);

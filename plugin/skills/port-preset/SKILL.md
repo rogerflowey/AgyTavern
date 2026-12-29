@@ -37,7 +37,7 @@ description: >-
 3. **对齐流式 + 同轮提交输出契约（必须同步洗净顶层契约与全部 `modules/*.md` 子模块）**：
    - `outputContractTheater`（`output_theater.md`）必须指示主对话框**逐字流式输出纯净 Markdown 正文**（严禁套 `<game>`/`<options>`/`<comment>` 外壳，严禁在正文中裸出 HTML `<div>`/`<style>`），正文写完后**在同一次响应内立即附带调用 `rp_commit_turn`** 提交元数据（`options`、`comment`、`summary`、`tags`、`hud`、可选一次性 `panels`、`status`，绝不传 `game`）；`outputContractChat`（`output_chat.md`）指示自然回复且不调用 `rp_commit_turn`。
    - **逐个清查 `modules/*.md` 与 `pre_rules/*.md`**：把所有要求输出 `<game>`、`<options>`、`<comment>`、`<summary>` 等旧 XML 标签的指令或示例，逐一改写为填入同轮 `rp_commit_turn` 对应参数（纯 `<game>` 包裹模块移除或停用）。
-   - **状态栏与持久化面板**：原预设自带状态栏、场记卡、人物面板时，长期维护的看板放到分支 `<STATE_DIR>/panels/<key>.md`（高频变动数值放 `rp_commit_turn.hud`，面板内写 `{{hud.<key>}}` 联动渲染，低频结构变动优先在动笔写正文前静默 `edit_file` 更新）。注意：`panels` 的 HTML 在隔离 Shadow DOM 中渲染（需自带内联 `<style>` 或用 Markdown），而 `customCss: { shared, sidebar, turnBar }` 用于定制外层阅读器与底栏外壳皮肤。
+   - **状态栏、完整档案与 Liquid 模板**：原预设自带状态栏、场记卡、人物面板时，长期维护的模板放到分支 `<STATE_DIR>/panels/<key>.md`（高频实时数据增量传 `rp_commit_turn.hud` 的 RFC 7396 JSON 对象，模板内用标准 Liquid `{{ hud.* }}` / `{% if %}` / `{% for %}` 渲染；精简 2–4 行每楼抬头标 `display: "inline"`，长篇人物卡/背包/关系网默认 `display: "sheet"` 进独立档案台、不占每楼 inline 也不重注正文）。注意：`panels` 的 HTML 在隔离 Shadow DOM 中渲染（需自带内联 `<style>` 或用 Markdown），而 `customCss: { shared, sidebar, turnBar }` 用于定制外层阅读器与底栏外壳皮肤。
 
 4. **单选档位用 `radioGroup`（如多套文风/人称/NSFW 档位归并同一 `radioGroup`），快捷控制用 `quickActions`**。
 

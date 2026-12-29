@@ -10,7 +10,7 @@ export const UI_CLIENT_VERSION: string =
     ? __AGY_TAVERN_VERSION__.trim()
     : '0.0.0';
 
-export type TabKey = 'reader' | 'campaigns' | 'worldbooks' | 'persona' | 'presets' | 'settings';
+export type TabKey = 'reader' | 'sheets' | 'campaigns' | 'worldbooks' | 'persona' | 'presets' | 'settings';
 export type SettingsSubTab = 'general' | 'extensions' | 'cg' | 'appearance' | 'io';
 
 export type SelectiveLogic = 'and_any' | 'not_all' | 'not_any' | 'and_all';
@@ -28,9 +28,34 @@ export interface StoryPanel {
   key?: string;
   title: string;
   content: string;
+  display?: 'sheet' | 'inline';
   collapsible?: boolean;
   defaultCollapsed?: boolean;
   persist?: boolean;
+}
+
+export interface RenderedSheetHeading {
+  level: number;
+  text: string;
+  id: string;
+}
+
+export interface RenderedSheetItem {
+  key: string;
+  title: string;
+  rawTitle: string;
+  display: 'sheet' | 'inline';
+  category?: string;
+  order?: number;
+  collapsible: boolean;
+  defaultCollapsed: boolean;
+  renderedContent: string;
+  rawContent: string;
+  headings: RenderedSheetHeading[];
+  charCount: number;
+  updatedFloor?: number;
+  renderError?: string;
+  filePath?: string;
 }
 
 export interface TurnRevisionItem {
@@ -47,8 +72,9 @@ export interface TurnRevisionItem {
     summary?: string;
   };
   tags?: Record<string, string>;
-  hud?: Record<string, string>;
+  hud?: Record<string, unknown>;
   panels?: StoryPanel[];
+  updatedSheets?: Array<{ key: string; title: string }>;
   amendMode?: 'replace' | 'splice';
   amendAnchor?: string;
   amendInstruction?: string;
@@ -146,8 +172,9 @@ export interface TurnItem {
     summary?: string;
   };
   tags?: Record<string, string>;
-  hud?: Record<string, string>;
+  hud?: Record<string, unknown>;
   panels?: StoryPanel[];
+  updatedSheets?: Array<{ key: string; title: string }>;
   amendsTurnId?: string;
   amendMode?: 'replace' | 'splice';
   amendAnchor?: string;
@@ -555,6 +582,9 @@ export interface StudioState {
     model: string;
   } | null;
   campaignVars?: Record<string, unknown>;
+  liveHud?: Record<string, unknown>;
+  sheets?: RenderedSheetItem[];
+  hudFilePath?: string;
   sixDimTemplate: string;
   stCatalog: {
     stRoot: string | null;

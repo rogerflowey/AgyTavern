@@ -12,14 +12,25 @@ import {
   PERSISTED_PANELS_VAR_KEY,
   readDirectorNotesFromVars,
   readPersistedPanelsFromVars,
+  resolvePanelDisplayMode,
+  sortPersistedPanels,
 } from './panel-ledger.js';
 import { estimateTextTokens } from './lore-engine.js';
-import { interpolatePanelsWithHud, readLiveHudFromVars } from './hud-state.js';
+import {
+  computeHudChangedKeys,
+  formatHudInlineSummary,
+  hudRecordsEqual,
+  interpolatePanelsWithHud,
+  LIVE_HUD_VAR_KEY,
+  readLiveHudFromVars,
+  type HudData,
+} from './hud-state.js';
 import { isPathInside, sanitizeId, type TavernStore } from './storage.js';
 import type {
   CampaignBranch,
   CampaignMeta,
   CharacterCardData,
+  PanelDisplayMode,
   PanelPriority,
   PersistedPanelRecord,
   StoryPanel,
@@ -42,6 +53,7 @@ export interface DirectorWorkspacePaths {
   refsDir: string;
   stateDir: string;
   panelsDir: string;
+  hudFile: string;
   directorNotesFile: string;
   historyDir: string;
   historyIndexFile: string;
@@ -55,6 +67,8 @@ export interface BranchStateSnapshot {
   initialized: boolean;
   panels: PersistedPanelRecord[];
   directorNotes: string;
+  hud?: HudData;
+  hasHudFile?: boolean;
   extraFiles: Record<string, string>;
 }
 
@@ -79,6 +93,16 @@ export function branchDirectorNotesFile(
 ): string {
   return store.assertInDataDir(
     path.join(branchStateDir(store, campaignId, branchId), 'director-notes.md'),
+  );
+}
+
+export function branchHudFile(
+  store: TavernStore,
+  campaignId: string,
+  branchId: string,
+): string {
+  return store.assertInDataDir(
+    path.join(branchStateDir(store, campaignId, branchId), 'hud.json'),
   );
 }
 
@@ -133,7 +157,7 @@ function normalizeExtraRelPath(relPath: string): string | null {
   if (!norm || norm.includes('\0')) return null;
   const segments = norm.split('/');
   if (segments.some((s) => !s || s === '.' || s === '..' || s.startsWith('.'))) return null;
-  if (norm === 'director-notes.md') return null;
+  if (norm === 'director-notes.md' || norm === 'hud.json') return null;
   if (segments[0] === 'panels' && segments.length === 2 && norm.endsWith('.md')) return null;
   if (!ALLOWED_STATE_TEXT_EXT_RE.test(norm)) return null;
   return norm;
@@ -173,12 +197,16 @@ function removeEmptyDirsRecursively(dirPath: string, stopAt: string, keepDirs: S
 }
 
 export function formatPanelWorkspaceMarkdown(panel: PersistedPanelRecord): string {
+  const display = resolvePanelDisplayMode(panel);
   const meta: Record<string, unknown> = {
     key: panel.key,
     title: panel.title,
+    display,
     collapsible: panel.collapsible !== false,
     defaultCollapsed: Boolean(panel.defaultCollapsed),
   };
+  if (panel.category) meta.category = panel.category;
+  if (typeof panel.order === 'number' && Number.isFinite(panel.order)) meta.order = panel.order;
   if (panel.priority) meta.priority = panel.priority;
   const body = String(panel.content || '').replace(/\r\n/g, '\n').trim();
   return formatFrontmatterMarkdown(meta, body ? `${body}\n` : '');
@@ -269,13 +297,26 @@ export function parsePanelWorkspaceMarkdown(
       ? (meta.priority as PanelPriority)
       : undefined;
 
+  const display: PanelDisplayMode =
+    meta.display === 'inline' || meta.placement === 'inline' || meta.inline === true
+      ? 'inline'
+      : 'sheet';
+
+  const category =
+    typeof meta.category === 'string' && meta.category.trim() ? meta.category.trim() : undefined;
+  const order =
+    typeof meta.order === 'number' && Number.isFinite(meta.order) ? meta.order : undefined;
+
   return {
     key,
     title,
     content: body,
     collapsible: meta.collapsible !== false,
     defaultCollapsed:
-      typeof meta.defaultCollapsed === 'boolean' ? meta.defaultCollapsed : true,
+      typeof meta.defaultCollapsed === 'boolean' ? meta.defaultCollapsed : false,
+    display,
+    ...(category ? { category } : {}),
+    ...(order !== undefined ? { order } : {}),
     ...(priority ? { priority } : {}),
   };
 }
@@ -294,12 +335,17 @@ export function writeBranchStateWorkspaceFromVars(
   const stateDir = branchStateDir(store, campaignId, branchId);
   const panelsDir = branchPanelsDir(store, campaignId, branchId);
   const notesFile = branchDirectorNotesFile(store, campaignId, branchId);
+  const hudFile = branchHudFile(store, campaignId, branchId);
 
   fs.mkdirSync(panelsDir, { recursive: true });
 
   // 1. director-notes.md (always present so agent can read_file / edit_file immediately)
   const notes = readDirectorNotesFromVars(vars ?? undefined);
   writeTextIfChangedAtomic(notesFile, notes ? `${notes}\n` : '');
+
+  // 1b. hud.json (always present as clean JSON mirror of vars._liveHud)
+  const liveHud = readLiveHudFromVars(vars ?? undefined);
+  writeTextIfChangedAtomic(hudFile, `${JSON.stringify(liveHud, null, 2)}\n`);
 
   // 2. panels/<key>.md (sync exact set, deleting stale panels removed on revert or patch)
   const persisted = readPersistedPanelsFromVars(vars ?? undefined);
@@ -341,7 +387,12 @@ export function writeBranchStateWorkspaceFromVars(
         if (path.resolve(full) === path.resolve(panelsDir)) continue;
         walkPrune(full);
       } else if (entry.isFile()) {
-        if (path.resolve(full) === path.resolve(notesFile)) continue;
+        if (
+          path.resolve(full) === path.resolve(notesFile) ||
+          path.resolve(full) === path.resolve(hudFile)
+        ) {
+          continue;
+        }
         if (!expectedExtraAbs.has(path.resolve(full))) {
           try {
             fs.unlinkSync(full);
@@ -369,7 +420,13 @@ export function ensureBranchStateWorkspace(
   const stateDir = branchStateDir(store, campaignId, branchId);
   const notesFile = branchDirectorNotesFile(store, campaignId, branchId);
   const panelsDir = branchPanelsDir(store, campaignId, branchId);
+  const hudFile = branchHudFile(store, campaignId, branchId);
   if (fs.existsSync(stateDir) && fs.existsSync(notesFile) && fs.existsSync(panelsDir)) {
+    if (!fs.existsSync(hudFile)) {
+      const resolvedVars = vars ?? store.getCampaignVars(campaignId, branchId);
+      const liveHud = readLiveHudFromVars(resolvedVars);
+      writeTextIfChangedAtomic(hudFile, `${JSON.stringify(liveHud, null, 2)}\n`);
+    }
     return;
   }
   writeBranchStateWorkspaceFromVars(
@@ -391,6 +448,7 @@ export function readBranchStateWorkspace(
   const stateDir = branchStateDir(store, campaignId, branchId);
   const panelsDir = branchPanelsDir(store, campaignId, branchId);
   const notesFile = branchDirectorNotesFile(store, campaignId, branchId);
+  const hudFile = branchHudFile(store, campaignId, branchId);
 
   if (!fs.existsSync(stateDir)) {
     return { initialized: false, panels: [], directorNotes: '', extraFiles: {} };
@@ -402,6 +460,26 @@ export function readBranchStateWorkspace(
       directorNotes = fs.readFileSync(notesFile, 'utf8').trim();
     } catch {
       directorNotes = '';
+    }
+  }
+
+  let hasHudFile = false;
+  let hud: HudData | undefined;
+  if (fs.existsSync(hudFile)) {
+    hasHudFile = true;
+    try {
+      const rawText = fs.readFileSync(hudFile, 'utf8').trim();
+      if (!rawText) {
+        hud = {};
+      } else {
+        const parsed = JSON.parse(rawText);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          hud = readLiveHudFromVars({ [LIVE_HUD_VAR_KEY]: parsed });
+        }
+      }
+    } catch {
+      // ignore malformed hud.json (falls back to vars._liveHud)
+      hud = undefined;
     }
   }
 
@@ -449,7 +527,12 @@ export function readBranchStateWorkspace(
         if (path.resolve(full) === path.resolve(panelsDir)) continue;
         walkExtra(full, depth + 1);
       } else if (entry.isFile()) {
-        if (path.resolve(full) === path.resolve(notesFile)) continue;
+        if (
+          path.resolve(full) === path.resolve(notesFile) ||
+          path.resolve(full) === path.resolve(hudFile)
+        ) {
+          continue;
+        }
         try {
           const real = fs.realpathSync(full);
           if (!isPathInside(realState, real)) continue;
@@ -474,8 +557,10 @@ export function readBranchStateWorkspace(
 
   return {
     initialized: true,
-    panels,
+    panels: sortPersistedPanels(panels),
     directorNotes,
+    ...(hasHudFile ? { hasHudFile } : {}),
+    ...(hud !== undefined ? { hud } : {}),
     extraFiles,
   };
 }
@@ -489,6 +574,9 @@ function panelRecordsEqual(a: PersistedPanelRecord[], b: PersistedPanelRecord[])
     if (
       pa.title.trim() !== pb.title.trim() ||
       pa.content.trim() !== pb.content.trim() ||
+      resolvePanelDisplayMode(pa) !== resolvePanelDisplayMode(pb) ||
+      (pa.category || '') !== (pb.category || '') ||
+      (pa.order ?? null) !== (pb.order ?? null) ||
       (pa.collapsible !== false) !== (pb.collapsible !== false) ||
       Boolean(pa.defaultCollapsed) !== Boolean(pb.defaultCollapsed) ||
       (pa.priority ?? inferPanelPriority(pa)) !== (pb.priority ?? inferPanelPriority(pb))
@@ -527,9 +615,12 @@ export function resolveWorkspaceStateForCommit(params: {
   commitFloor: number;
 }): {
   mergedPanels: StoryPanel[];
+  updatedSheets: Array<{ key: string; title: string }>;
   nextPersisted: PersistedPanelRecord[];
   nextDirectorNotes: string;
   nextExtraFiles: Record<string, string>;
+  diskHud?: HudData;
+  diskHudChanged: boolean;
   varsPatch: Record<string, unknown>;
   stateChangedFromDisk: boolean;
 } {
@@ -547,14 +638,18 @@ export function resolveWorkspaceStateForCommit(params: {
   const basePersisted = readPersistedPanelsFromVars(baseVars);
   const baseNotes = readDirectorNotesFromVars(baseVars);
   const baseExtra = readStateExtraFilesFromVars(baseVars);
+  const baseHud = readLiveHudFromVars(baseVars);
 
   const disk = readBranchStateWorkspace(store, campaignId, branchId);
   const diskPanelsChanged = disk.initialized && !panelRecordsEqual(disk.panels, basePersisted);
   const diskNotesChanged = disk.initialized && disk.directorNotes.trim() !== baseNotes.trim();
   const diskExtraChanged = disk.initialized && !stringRecordEqual(disk.extraFiles, baseExtra);
+  const diskHudChanged =
+    disk.initialized && disk.hud !== undefined && !hudRecordsEqual(disk.hud, baseHud);
 
   // Merge updatedFloor onto disk panels that actually changed or were newly added
   const prevByKey = new Map(basePersisted.map((p) => [p.key, p]));
+  const updatedSheets: Array<{ key: string; title: string }> = [];
   const nextPersisted: PersistedPanelRecord[] = diskPanelsChanged
     ? disk.panels.map((p) => {
         const prev = prevByKey.get(p.key);
@@ -562,9 +657,15 @@ export function resolveWorkspaceStateForCommit(params: {
           prev &&
           prev.title.trim() === p.title.trim() &&
           prev.content.trim() === p.content.trim() &&
+          resolvePanelDisplayMode(prev) === resolvePanelDisplayMode(p) &&
+          (prev.category || '') === (p.category || '') &&
+          (prev.order ?? null) === (p.order ?? null) &&
           (prev.collapsible !== false) === (p.collapsible !== false) &&
           Boolean(prev.defaultCollapsed) === Boolean(p.defaultCollapsed) &&
           prev.priority === p.priority;
+        if (!unchanged && resolvePanelDisplayMode(p) === 'sheet') {
+          updatedSheets.push({ key: p.key, title: p.title });
+        }
         return {
           ...p,
           updatedFloor: unchanged ? prev?.updatedFloor : commitFloor,
@@ -574,16 +675,23 @@ export function resolveWorkspaceStateForCommit(params: {
       ? readPersistedPanelsFromVars(amendTargetVars)
       : basePersisted;
 
-  // Build final turn panels: persisted panels first (stable order), then ephemeral floor panels
-  const mergedPanels: StoryPanel[] = nextPersisted.map((rec) => ({
+  // Build final per-turn inline panels:
+  // - ONLY persisted panels with `display === 'inline'` enter `turn.panels`
+  // - Persistent `sheet` panels live in the dedicated Sheets/Dossier workbench (never dumped inline!)
+  // - One-off ephemeral `rp_commit_turn.panels` always render inline on this floor
+  const inlinePersisted = nextPersisted.filter(
+    (rec) => resolvePanelDisplayMode(rec) === 'inline',
+  );
+  const mergedPanels: StoryPanel[] = inlinePersisted.map((rec) => ({
     key: rec.key,
     title: rec.title,
     content: rec.content,
+    display: 'inline',
     collapsible: rec.collapsible,
     defaultCollapsed: rec.defaultCollapsed,
     ...(rec.priority ? { priority: rec.priority } : {}),
   }));
-  const seenKeys = new Set(nextPersisted.map((r) => r.key));
+  const seenKeys = new Set(inlinePersisted.map((r) => r.key));
   for (const ep of submittedPanels) {
     if (!ep || !ep.title?.trim() || !ep.content?.trim()) continue;
     const k = ep.key?.trim();
@@ -596,6 +704,7 @@ export function resolveWorkspaceStateForCommit(params: {
       ...(typeof ep.textSummary === 'string' && ep.textSummary.trim()
         ? { textSummary: ep.textSummary.trim() }
         : {}),
+      display: 'inline',
       collapsible: ep.collapsible !== false,
       defaultCollapsed: Boolean(ep.defaultCollapsed),
       ...(ep.priority ? { priority: ep.priority } : {}),
@@ -632,11 +741,15 @@ export function resolveWorkspaceStateForCommit(params: {
 
   return {
     mergedPanels,
+    updatedSheets,
     nextPersisted,
     nextDirectorNotes,
     nextExtraFiles,
+    ...(disk.hud !== undefined ? { diskHud: disk.hud } : {}),
+    diskHudChanged,
     varsPatch,
-    stateChangedFromDisk: diskPanelsChanged || diskNotesChanged || diskExtraChanged,
+    stateChangedFromDisk:
+      diskPanelsChanged || diskNotesChanged || diskExtraChanged || diskHudChanged,
   };
 }
 
@@ -644,7 +757,7 @@ export function resolveWorkspaceStateForCommit(params: {
  * Retroactively re-sync a branch's `state/` workspace onto an already-committed turn
  * during the same user turn (called by `PostToolUse` when a parallel or follow-up
  * `edit_file`/`write_file` finishes *after* `rp_commit_turn`).
- * Preserves one-off ephemeral panels and re-interpolates `{{hud.<key>}}` placeholders.
+ * Preserves one-off ephemeral panels and re-renders Liquid templates against current `hud`.
  */
 export function resyncCommittedTurnFromWorkspace(params: {
   store: TavernStore;
@@ -687,15 +800,39 @@ export function resyncCommittedTurnFromWorkspace(params: {
     commitFloor: targetTurn.floor,
   });
 
-  if (Object.keys(resolved.varsPatch).length > 0) {
-    store.mergeCampaignVars(campaignId, resolved.varsPatch, branchId);
+  const extraPatch: Record<string, unknown> = { ...resolved.varsPatch };
+  if (resolved.diskHudChanged && resolved.diskHud !== undefined) {
+    extraPatch[LIVE_HUD_VAR_KEY] =
+      Object.keys(resolved.diskHud).length > 0 ? resolved.diskHud : null;
+  }
+  if (Object.keys(extraPatch).length > 0) {
+    store.mergeCampaignVars(campaignId, extraPatch, branchId);
   }
   const nextVars = store.getCampaignVars(campaignId, branchId);
-  const liveHud = targetTurn.hud ?? readLiveHudFromVars(nextVars);
-  const renderedPanels = interpolatePanelsWithHud(resolved.mergedPanels, liveHud);
+  const liveHud = resolved.diskHudChanged
+    ? readLiveHudFromVars(nextVars)
+    : targetTurn.hud ?? readLiveHudFromVars(nextVars);
+  const prevHud = readLiveHudFromVars(baseVars);
+  const renderedPanels = interpolatePanelsWithHud(resolved.mergedPanels, liveHud, {
+    prevHud,
+    changedKeys: computeHudChangedKeys(prevHud, liveHud),
+    floor: targetTurn.floor,
+    arc: targetTurn.arc,
+  });
+
+  const existingUpdatedMap = new Map<string, { key: string; title: string }>();
+  for (const s of targetTurn.updatedSheets || []) {
+    existingUpdatedMap.set(s.key, s);
+  }
+  for (const s of resolved.updatedSheets) {
+    existingUpdatedMap.set(s.key, s);
+  }
+  const mergedUpdatedSheets = Array.from(existingUpdatedMap.values());
 
   const updatedTurn = store.updateTurnContent(campaignId, targetTurn.id, {
+    ...(Object.keys(liveHud).length > 0 ? { hud: liveHud } : {}),
     panels: renderedPanels,
+    ...(mergedUpdatedSheets.length > 0 ? { updatedSheets: mergedUpdatedSheets } : {}),
     varsSnapshot: { ...nextVars },
   });
 
@@ -737,10 +874,8 @@ function formatProjectedFloorMarkdown(turn: StoryTurn, userName: string): string
   }
 
   if (turn.hud && Object.keys(turn.hud).length > 0) {
-    const hudStr = Object.entries(turn.hud)
-      .map(([k, v]) => `${k}=${v}`)
-      .join(' | ');
-    lines.push(`- **实时状态 (HUD)**：${hudStr}`);
+    const hudStr = formatHudInlineSummary(turn.hud);
+    if (hudStr) lines.push(`- **实时状态 (HUD)**：${hudStr}`);
   }
 
   if (turn.userMessage?.trim()) {
@@ -1064,6 +1199,7 @@ export function buildDirectorWorkspacePaths(params: {
   const { store, campaign, branch, card, worldbooks } = params;
   const stateDir = branchStateDir(store, campaign.id, branch.id);
   const panelsDir = branchPanelsDir(store, campaign.id, branch.id);
+  const hudFile = branchHudFile(store, campaign.id, branch.id);
   const directorNotesFile = branchDirectorNotesFile(store, campaign.id, branch.id);
   const historyDir = branchHistoryDir(store, campaign.id, branch.id);
 
@@ -1086,6 +1222,7 @@ export function buildDirectorWorkspacePaths(params: {
     refsDir: path.join(store.dataDir, 'references'),
     stateDir,
     panelsDir,
+    hudFile,
     directorNotesFile,
     historyDir,
     historyIndexFile: path.join(historyDir, 'index.md'),

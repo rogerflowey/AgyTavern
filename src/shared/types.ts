@@ -79,6 +79,8 @@ export type LoreInjectionMode = 'auto' | 'pointer';
 
 export type PanelPriority = 'core' | 'normal' | 'low';
 
+export type PanelDisplayMode = 'sheet' | 'inline';
+
 export interface QueriedLoreRecord {
   key: string;
   comment: string;
@@ -303,7 +305,9 @@ export interface StoryPanel {
   textSummary?: string;
   collapsible?: boolean;
   defaultCollapsed?: boolean;
-  /** Rehydration truncation priority: 'core' ledgers are protected first during post-compact rehydration */
+  /** Display surface: 'inline' renders inside per-turn TurnBar/Reader; 'sheet' lives in the dedicated Sheets/Dossier workbench */
+  display?: PanelDisplayMode;
+  /** Rehydration truncation priority (legacy metadata preserved for compatibility) */
   priority?: PanelPriority;
 }
 
@@ -313,6 +317,12 @@ export interface PersistedPanelRecord {
   content: string;
   collapsible: boolean;
   defaultCollapsed: boolean;
+  /** Where this persisted panel renders: 'sheet' (default, dedicated Dossier/Sheets tab) or 'inline' (per-turn compact HUD) */
+  display?: PanelDisplayMode;
+  /** Optional grouping label in the Sheets workbench (e.g. "角色卡", "战备", "队友") */
+  category?: string;
+  /** Optional sort order in the Sheets workbench (lower first) */
+  order?: number;
   priority?: PanelPriority;
   updatedFloor?: number;
 }
@@ -333,8 +343,9 @@ export interface StoryTurnRevision {
   options: string[];
   status?: TurnStatusSnapshot;
   tags?: Record<string, string>;
-  hud?: Record<string, string>;
+  hud?: Record<string, unknown>;
   panels?: StoryPanel[];
+  updatedSheets?: Array<{ key: string; title: string }>;
   amendMode?: 'replace' | 'splice';
   amendAnchor?: string;
   amendInstruction?: string;
@@ -355,10 +366,12 @@ export interface StoryTurn {
   status?: TurnStatusSnapshot;
   /** Open key-value header badges (e.g. { "地点": "...", "好感": "72" }) */
   tags?: Record<string, string>;
-  /** Persistent incremental live HUD snapshot (volatile per-turn gauges/meters carried forward across turns) */
-  hud?: Record<string, string>;
-  /** Open structured blocks rendered below prose (status cards, summaries, inner thoughts, etc.) */
+  /** Persistent incremental live state object (RFC 7396 merged JSON, referenced by Liquid templates via `{{ hud.* }}`) */
+  hud?: Record<string, unknown>;
+  /** Per-turn inline blocks rendered below prose (inline HUD templates, dice rolls, tactical maps, one-off panels) */
   panels?: StoryPanel[];
+  /** Persistent sheet panels (`display: "sheet"`) newly created or updated on this floor (shown as lightweight chips, never dumped inline) */
+  updatedSheets?: Array<{ key: string; title: string }>;
   /** Originating conversation ID for branch/fork disambiguation */
   conversationId?: string;
   /** Branch ID within campaign branches.json */
@@ -403,7 +416,7 @@ export interface HandoffTailTurn {
   comment?: string;
   status?: TurnStatusSnapshot;
   tags?: Record<string, string>;
-  hud?: Record<string, string>;
+  hud?: Record<string, unknown>;
 }
 
 export type BranchKind = 'root' | 'compaction' | 'fork';

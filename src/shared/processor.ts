@@ -86,7 +86,7 @@ export interface PostCommitDraft {
   comment: string;
   commentLabel?: string;
   tags: Record<string, string>;
-  hud?: Record<string, string>;
+  hud?: Record<string, unknown>;
   panels: StoryPanel[];
   status?: StoryTurn['status'];
 }

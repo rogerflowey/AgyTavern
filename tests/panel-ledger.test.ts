@@ -53,7 +53,7 @@ const SAMPLE_LEDGER_V2 = [
 ].join('\n');
 
 describe('panel-ledger: persisted panel & director-notes rehydration + revert rollback', () => {
-  it('infers panel priority, orders core ledgers first, and emits file pointers for overflow panels', () => {
+  it('emits a compact 1-line-per-file directory manifest without injecting panel bodies, and extracts markdown TOC headings', () => {
     expect(inferPanelPriority({ key: 'character_ledger', title: '人物档案' })).toBe('core');
     expect(inferPanelPriority({ key: 'decor_widget', title: '装饰栏' })).toBe('low');
     expect(inferPanelPriority({ key: 'misc_box', title: '杂项' })).toBe('normal');
@@ -63,6 +63,8 @@ describe('panel-ledger: persisted panel & director-notes rehydration + revert ro
         key: 'decor_fx',
         title: '装饰栏',
         content: 'x'.repeat(800),
+        display: 'inline',
+        order: 2,
         collapsible: true,
         defaultCollapsed: true,
         priority: 'low',
@@ -72,6 +74,9 @@ describe('panel-ledger: persisted panel & director-notes rehydration + revert ro
         key: 'character_ledger',
         title: '📋 人物档案',
         content: '核心角色状态与关系网',
+        display: 'sheet',
+        category: '角色卡',
+        order: 1,
         collapsible: true,
         defaultCollapsed: false,
         priority: 'core',
@@ -82,9 +87,15 @@ describe('panel-ledger: persisted panel & director-notes rehydration + revert ro
     const md = formatPersistedPanelsForRehydration(panels, 500, {
       panelsDir: '/tmp/branch/state/panels',
     });
-    expect(md).toContain('核心角色状态与关系网');
-    expect(md).toContain('[已折叠，未展开] 装饰栏');
-    expect(md).toContain('read_file("/tmp/branch/state/panels/decor_fx.md")');
+    expect(md).toContain('## 当前分支面板与档案目录');
+    expect(md).toContain('📋 人物档案');
+    expect(md).toContain('/tmp/branch/state/panels/character_ledger.md');
+    expect(md).toContain('/tmp/branch/state/panels/decor_fx.md');
+    // Intentionally NEVER injects full panel bodies into rehydration context
+    expect(md).not.toContain('核心角色状态与关系网');
+    expect(md).not.toContain('xxxxx');
+    // Respects explicit `order` sorting
+    expect(md.indexOf('character_ledger.md')).toBeLessThan(md.indexOf('decor_fx.md'));
   });
 
   it('excludes _persistedPanels & _directorNotes from raw Campaign Vars JSON dump, rehydrates cleanly after /compact, and rolls back on Revert', () => {
@@ -189,7 +200,7 @@ describe('panel-ledger: persisted panel & director-notes rehydration + revert ro
       '导演幕后手记',
     );
 
-    // 2. Post-`/compact` rehydration renders latest panel & notes cleanly as Markdown
+    // 2. Post-`/compact` rehydration emits compact directory index (zero panel body dump) + director notes
     const rehydration = buildPostCheckpointRehydrationSections({
       campaign: camp,
       card,
@@ -203,10 +214,10 @@ describe('panel-ledger: persisted panel & director-notes rehydration + revert ro
       checkpointStepIndex: 10,
     });
     const rehydratedText = rehydration.sections.join('\n\n');
-    expect(rehydratedText).toContain('## 当前持久化状态面板快照');
-    expect(rehydratedText).toContain('key: "character_ledger"');
-    expect(rehydratedText).toContain('- **守钟人**：`81`');
-    expect(rehydratedText).toContain('- **机械猫头鹰**：`68`');
+    expect(rehydratedText).toContain('## 当前分支面板与档案目录');
+    expect(rehydratedText).toContain('character_ledger.md');
+    expect(rehydratedText).toContain('📋 主角档案与关系账本');
+    expect(rehydratedText).not.toContain('- **守钟人**：`81`');
     expect(rehydratedText).not.toContain('"_persistedPanels"');
 
     const startOnly = buildSessionStartSections({

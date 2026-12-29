@@ -12,6 +12,7 @@ import './styles.css';
 import { RichPanelContent, RpMarkdown } from './markdown';
 import { applyLayeredCustomCssToDocument } from './html-panel';
 import { ReaderSearchBar, type ReaderSearchBarHandle } from './ReaderSearchBar';
+import { SheetsTab } from './SheetsTab';
 import { SetupTab } from './SetupTab';
 import { HelpModal } from './HelpModal';
 import {
@@ -82,6 +83,7 @@ function AgyTavernApp() {
   const [canOpenFile, setCanOpenFile] = useState(false);
   const [state, setState] = useState<StudioState | null>(null);
   const [tab, setTab] = useState<TabKey>('reader');
+  const [selectedSheetKey, setSelectedSheetKey] = useState<string>('');
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('general');
   const [busy, setBusy] = useState(false);
   const [sendingChat, setSendingChat] = useState(false);
@@ -501,6 +503,13 @@ function AgyTavernApp() {
         enabledMods: next.activePreset?.modules?.filter((m) => m.enabled).length || 0,
         varsLen: Object.keys(next.campaignVars || {}).length,
         varsJson: JSON.stringify(next.campaignVars || {}),
+        liveHudJson: JSON.stringify(next.liveHud || {}),
+        sheetsSig: (next.sheets || [])
+          .map(
+            (s) =>
+              `${s.key}:${s.display}:${s.title}:${s.updatedFloor ?? ''}:${s.renderedContent.length}:${s.rawContent.length}:${s.renderError || ''}`,
+          )
+          .join(','),
         realTok: next.liveTelemetry?.realContextTokens || 0,
         userTurns: next.liveTelemetry?.totalUserTurns || 0,
         triggeredLore: next.triggeredLore?.length || 0,
@@ -529,6 +538,7 @@ function AgyTavernApp() {
           const ft = hydratedNext.focusTab as string;
           if (
             ft === 'reader' ||
+            ft === 'sheets' ||
             ft === 'campaigns' ||
             ft === 'worldbooks' ||
             ft === 'persona' ||
@@ -1765,7 +1775,22 @@ function AgyTavernApp() {
     );
   }, [state?.branches, state?.config?.branchSortOrder]);
 
-  const campaignVarsCount = Object.keys(state?.campaignVars || {}).length;
+  const visibleCampaignVars = useMemo(() => {
+    const raw = state?.campaignVars || {};
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (!k.startsWith('_')) out[k] = v;
+    }
+    return out;
+  }, [state?.campaignVars]);
+  const campaignVarsCount = Object.keys(visibleCampaignVars).length;
+  const totalSheetsCount = (state?.sheets || []).length;
+  const primarySheetsCount = (state?.sheets || []).filter((s) => s.display !== 'inline').length;
+  const openSheet = useCallback((sheetKey?: string) => {
+    if (sheetKey) setSelectedSheetKey(sheetKey);
+    setInspector(null);
+    setTab('sheets');
+  }, []);
   const visibleQuickActions =
     camp && state?.activePreset?.quickActions
       ? state.activePreset.quickActions.filter(
@@ -1922,6 +1947,7 @@ function AgyTavernApp() {
         {(
           [
             ['reader', '阅读'],
+            ['sheets', '档案'],
             ['campaigns', '剧目与卡'],
             ['worldbooks', '世界书'],
             ['persona', '玩家与口味'],
@@ -1941,6 +1967,11 @@ function AgyTavernApp() {
             }}
           >
             {label}
+            {key === 'sheets' && totalSheetsCount > 0 ? (
+              <span className="tab-count" title={`共 ${totalSheetsCount} 份档案/模板`}>
+                {primarySheetsCount > 0 ? primarySheetsCount : totalSheetsCount}
+              </span>
+            ) : null}
             {key === 'settings' && (state?.dataWarnings?.length || 0) > 0 ? (
               <span className="tab-dot" title={`检测到 ${state?.dataWarnings?.length} 条数据校验告警`} />
             ) : null}
@@ -2528,6 +2559,15 @@ function AgyTavernApp() {
 
                         <button
                           type="button"
+                          className="btn sm"
+                          onClick={() => openSheet()}
+                          title={`打开完整角色卡与档案工作台（${totalSheetsCount} 份）`}
+                        >
+                          📋{totalSheetsCount > 0 ? ` ${primarySheetsCount > 0 ? primarySheetsCount : totalSheetsCount}` : ''}
+                        </button>
+
+                        <button
+                          type="button"
                           className={`btn sm ${searchOpen || isReaderFiltered ? 'primary' : ''}`}
                           onClick={() => {
                             const nextOpen = !searchOpen;
@@ -2713,7 +2753,7 @@ function AgyTavernApp() {
                                         onClick={() => {
                                           setPopoverVarsErr('');
                                           setEditingPopoverVars(
-                                            JSON.stringify(state.campaignVars || {}, null, 2),
+                                            JSON.stringify(visibleCampaignVars, null, 2),
                                           );
                                         }}
                                       >
@@ -2733,9 +2773,14 @@ function AgyTavernApp() {
                                                 return;
                                               }
                                               setPopoverVarsErr('');
+                                              // Preserve internal `_`-prefixed keys (_liveHud, _persistedPanels, _dice, etc.)
+                                              const preservedInternal: Record<string, unknown> = {};
+                                              for (const [k, v] of Object.entries(state.campaignVars || {})) {
+                                                if (k.startsWith('_')) preservedInternal[k] = v;
+                                              }
                                               const res = await callTool('rp_app_update_campaign', {
                                                 action: 'update_vars',
-                                                vars: parsed,
+                                                vars: { ...preservedInternal, ...parsed },
                                               });
                                               if (res && !res.isError) {
                                                 setEditingPopoverVars(null);
@@ -2767,12 +2812,16 @@ function AgyTavernApp() {
                                         className={`btn sm ${confirmKey === 'vars:clear' ? 'danger' : ''}`}
                                         disabled={busy}
                                         onClick={() =>
-                                          requestConfirm('vars:clear', () =>
-                                            callTool('rp_app_update_campaign', {
+                                          requestConfirm('vars:clear', () => {
+                                            const preservedInternal: Record<string, unknown> = {};
+                                            for (const [k, v] of Object.entries(state.campaignVars || {})) {
+                                              if (k.startsWith('_')) preservedInternal[k] = v;
+                                            }
+                                            return callTool('rp_app_update_campaign', {
                                               action: 'update_vars',
-                                              vars: {},
-                                            }),
-                                          )
+                                              vars: preservedInternal,
+                                            });
+                                          })
                                         }
                                       >
                                         {confirmKey === 'vars:clear' ? '确认清空？' : '清空'}
@@ -2800,11 +2849,11 @@ function AgyTavernApp() {
                                   </div>
                                 ) : campaignVarsCount > 0 ? (
                                   <pre className="popover-vars-pre">
-                                    {JSON.stringify(state.campaignVars, null, 2)}
+                                    {JSON.stringify(visibleCampaignVars, null, 2)}
                                   </pre>
                                 ) : (
                                   <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                                    当前分支暂无状态变量；点「编辑」可写入初始 JSON（如 HP、SAN、金币），扩展也会自动维护自己的数据。
+                                    当前分支暂无自定义变量；角色卡、档案与实时 <code>hud.json</code> 请在顶部「📋 档案」页查看与编辑。
                                   </div>
                                 )}
                               </div>
@@ -3332,6 +3381,7 @@ function AgyTavernApp() {
                         tags: turn.tags,
                         hud: turn.hud,
                         panels: turn.panels,
+                        updatedSheets: turn.updatedSheets,
                         amendMode: turn.amendMode,
                         amendAnchor: turn.amendAnchor,
                         amendInstruction: turn.amendInstruction,
@@ -3723,6 +3773,21 @@ function AgyTavernApp() {
                                 busy={busy}
                               />
                             )}
+                            {viewingRev.updatedSheets && viewingRev.updatedSheets.length > 0 && (
+                              <div className="updated-sheets-strip">
+                                <span className="updated-sheets-label">📋 本轮已更新档案：</span>
+                                {viewingRev.updatedSheets.map((us) => (
+                                  <button
+                                    key={us.key}
+                                    type="button"
+                                    className="updated-sheet-chip"
+                                    onClick={() => openSheet(us.key)}
+                                  >
+                                    {us.title} →
+                                  </button>
+                                ))}
+                              </div>
+                            )}
                             {viewingRev.panels && viewingRev.panels.length > 0 && (
                               <div className="turn-panels" data-search-section="面板">
                                 {viewingRev.panels.map((panel, pi) =>
@@ -3977,7 +4042,23 @@ function AgyTavernApp() {
             </div>
           )}
 
-          {state && tab !== 'reader' && (
+          {state && tab === 'sheets' && (
+            <SheetsTab
+              state={state}
+              busy={busy}
+              confirmKey={confirmKey}
+              selectedKey={selectedSheetKey}
+              onSelectKey={setSelectedSheetKey}
+              canOpenFile={canOpenFile}
+              openFile={openFile}
+              callTool={callTool}
+              requestConfirm={requestConfirm}
+              copyText={copyText}
+              showToast={showToast}
+            />
+          )}
+
+          {state && tab !== 'reader' && tab !== 'sheets' && (
             <SetupTab
               state={state}
               activeTab={tab}

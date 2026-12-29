@@ -23,6 +23,7 @@ import {
 import {
   branchDirectorNotesFile,
   branchHistoryDir,
+  branchHudFile,
   branchPanelsDir,
   branchStateDir,
   readBranchStateWorkspace,
@@ -34,6 +35,7 @@ import {
   DIRECTOR_NOTES_VAR_KEY,
   PERSISTED_PANELS_VAR_KEY,
 } from './panel-ledger.js';
+import { LIVE_HUD_VAR_KEY } from './hud-state.js';
 
 export { parseTranscriptHeaderMeta, type TranscriptHeaderMeta };
 
@@ -160,6 +162,9 @@ function computeForkSeedVars(params: {
       if (disk.panels.length > 0) {
         parentLiveVars[PERSISTED_PANELS_VAR_KEY] = disk.panels;
       }
+      if (disk.hud && Object.keys(disk.hud).length > 0) {
+        parentLiveVars[LIVE_HUD_VAR_KEY] = disk.hud;
+      }
       if (disk.directorNotes.trim()) {
         parentLiveVars[DIRECTOR_NOTES_VAR_KEY] = disk.directorNotes.trim();
       }
@@ -258,12 +263,13 @@ export function buildForkWorkspaceRedirectNotice(params: {
   const { store, campaign, branch } = params;
   const stateDir = branchStateDir(store, campaign.id, branch.id);
   const panelsDir = branchPanelsDir(store, campaign.id, branch.id);
+  const hudFile = branchHudFile(store, campaign.id, branch.id);
   const notesFile = branchDirectorNotesFile(store, campaign.id, branch.id);
   const historyDir = branchHistoryDir(store, campaign.id, branch.id);
   return [
     `[分支路径更新 · 已切换至独立分支「${branch.label}」(\`${branch.id}\`)]`,
     `- **请立即改用以下本分支专属路径**（开局消息中父分支的旧 \`state/\` 与 \`history/\` 路径已受沙盒隔离保护，切勿继续读写父分支目录）：`,
-    `  - **本分支唯一可写状态区（\`state/\`）**：\`${stateDir}\`（幕后手记 \`${notesFile}\` · 持久化面板目录 \`${panelsDir}\`）`,
+    `  - **本分支唯一可写状态区（\`state/\`）**：\`${stateDir}\`（状态数据 \`${hudFile}\` · 面板/档案目录 \`${panelsDir}\` · 幕后手记 \`${notesFile}\`）`,
     `  - **本分支只读历史投影（\`history/\`）**：索引 \`${path.join(historyDir, 'index.md')}\` · 单楼 \`${path.join(historyDir, 'floors')}/001.md\` · OOC \`${path.join(historyDir, 'ooc.md')}\``,
     `  - **工具路由参数**：调用 \`rp_commit_turn\` / \`rp_ext_call\` 时传 \`campaignId: "${campaign.id}", branchId: "${branch.id}"\`。`,
   ].join('\n');

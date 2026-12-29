@@ -62,12 +62,14 @@ import {
 } from '../shared/data-guard.js';
 import {
   applyHudPatch,
+  computeHudChangedKeys,
   hudRecordsEqual,
   interpolatePanelsWithHud,
   LIVE_HUD_VAR_KEY,
   normalizeHudPatchInput,
   readLiveHudFromVars,
 } from '../shared/hud-state.js';
+import { resolvePanelDisplayMode } from '../shared/panel-ledger.js';
 import {
   recordRecentTurnCommit,
   waitForInflightStateWrites,
@@ -517,14 +519,14 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           hud: {
             type: 'object',
-            additionalProperties: { type: ['string', 'number', 'boolean', 'null'] },
+            additionalProperties: true,
             description:
-              'Persistent incremental live state values referenced by persisted panels via `{{hud.<key>}}` (or `{{hud.<key>|fallback}}`), e.g. { "HP": "22/34", "AC": "16", "浊度": "41%", "战场态势": null }. Omitted keys carry forward automatically; pass null or "" to delete. Not rendered as a separate UI bar — panels referencing `{{hud.*}}` update automatically with 0 extra edit_file calls.',
+              'Persistent incremental live state JSON object merged via RFC 7396 (supports numbers, booleans, strings, arrays, nested objects, e.g. { "pc": { "hp": 9, "maxHp": 10 }, "combat": null }). Omitted keys carry forward automatically; pass null (or "") to delete a key or whole subtree; mirrored to `<STATE_DIR>/hud.json`. NOT hardcoded-rendered in UI — panels/sheets under `<STATE_DIR>/panels/*.md` render via Liquid templates referencing `{{ hud.* }}`, `{% if hud.* %}`, `{% for ... %}`, `prev`, `changed`, `floor`.',
           },
           panels: {
             type: 'array',
             description:
-              'Optional one-off/ephemeral panels for this floor only. Long-lived persisted panels live as Markdown files under `<STATE_DIR>/panels/<key>.md` (prefer silent edit_file/write_file before streaming prose when structure changes; auto-synced and snapshotted on commit).',
+              'Optional one-off/ephemeral inline panels for this floor only. Long-lived persisted templates/sheets live under `<STATE_DIR>/panels/<key>.md` (use frontmatter `display: "inline"` for a compact 2-4 line Liquid HUD bar, or `display: "sheet"` [default] for full character sheets/inventory/NPC ledgers shown in the dedicated Sheets tab without cluttering inline floors).',
             items: {
               type: 'object',
               required: ['title', 'content'],
@@ -1156,10 +1158,10 @@ async function handleTool(req: CallToolRequest) {
           store.mergeCampaignVars(camp.id, workspaceResolved.varsPatch, branch.id);
         }
 
-        // Persistent incremental live HUD (`vars._liveHud`):
-        // - Normal turns merge delta onto branch's current `_liveHud`.
+        // Persistent incremental live HUD (`vars._liveHud`, mirrored to `state/hud.json`):
+        // - Normal turns merge RFC 7396 delta onto disk `state/hud.json` (if edited) or branch `_liveHud`.
         // - Amends with explicit `hud` merge cleanly against pre-amend baseline (preventing ghost state leakage from superseded turns).
-        // - Amends omitting `hud` preserve the amendTarget's existing HUD verbatim.
+        // - Amends omitting `hud` preserve the amendTarget's existing HUD verbatim (unless disk hud.json was explicitly edited).
         const parsedHud = normalizeHudPatchInput(args.hud);
         let preAmendHudVars: Record<string, unknown> = reconciledCommit.vars;
         if (amendTarget) {
@@ -1167,18 +1169,30 @@ async function handleTool(req: CallToolRequest) {
           const preAmendTurn = targetIdx > 0 ? allAncestry[targetIdx - 1] : undefined;
           preAmendHudVars = preAmendTurn?.varsSnapshot ?? branch.initialVars ?? {};
         }
-        const baseHud = amendTarget
-          ? parsedHud.hasInput
-            ? readLiveHudFromVars(preAmendHudVars)
-            : amendTarget.varsSnapshot
-              ? readLiveHudFromVars(amendTarget.varsSnapshot)
-              : { ...(amendTarget.hud || {}) }
+        const preTurnHud = amendTarget
+          ? readLiveHudFromVars(preAmendHudVars)
           : readLiveHudFromVars(reconciledCommit.vars);
+        const baseHud = workspaceResolved.diskHudChanged && workspaceResolved.diskHud !== undefined
+          ? workspaceResolved.diskHud
+          : amendTarget
+            ? parsedHud.hasInput
+              ? readLiveHudFromVars(preAmendHudVars)
+              : amendTarget.varsSnapshot
+                ? readLiveHudFromVars(amendTarget.varsSnapshot)
+                : { ...(amendTarget.hud || {}) }
+            : readLiveHudFromVars(reconciledCommit.vars);
         const hudResolved = parsedHud.hasInput
           ? applyHudPatch(baseHud, parsedHud.patch)
-          : { nextHud: baseHud, changed: false, updatedKeys: [], deletedKeys: [] };
+          : {
+              nextHud: baseHud,
+              changed: workspaceResolved.diskHudChanged,
+              updatedKeys: [],
+              deletedKeys: [],
+              changedKeys: computeHudChangedKeys(preTurnHud, baseHud),
+            };
         const shouldPersistHudVar =
           hudResolved.changed ||
+          workspaceResolved.diskHudChanged ||
           (Boolean(amendTarget) &&
             parsedHud.hasInput &&
             !hudRecordsEqual(readLiveHudFromVars(reconciledCommit.vars), hudResolved.nextHud));
@@ -1193,9 +1207,16 @@ async function handleTool(req: CallToolRequest) {
           );
         }
 
+        const hudChangedKeys = computeHudChangedKeys(preTurnHud, hudResolved.nextHud);
         const renderedPanels = interpolatePanelsWithHud(
           workspaceResolved.mergedPanels,
           hudResolved.nextHud,
+          {
+            prevHud: preTurnHud,
+            changedKeys: hudChangedKeys,
+            floor: commitFloor,
+            arc: branch.arcNumber,
+          },
         );
 
         const baseDraft = {
@@ -1262,6 +1283,9 @@ async function handleTool(req: CallToolRequest) {
               ? { hud: processed.draft.hud }
               : {}),
             ...(processed.draft.panels.length > 0 ? { panels: processed.draft.panels } : {}),
+            ...(workspaceResolved.updatedSheets.length > 0
+              ? { updatedSheets: workspaceResolved.updatedSheets }
+              : {}),
             ...(parsedCgCue ? { cgCue: parsedCgCue } : {}),
             ...(lastTurnLoreKeys.length > 0 ? { triggeredLoreKeys: lastTurnLoreKeys } : {}),
             branchId: branch.id,
@@ -1466,6 +1490,11 @@ async function handleTool(req: CallToolRequest) {
           ? { ...turn, cgAssets: [...(turn.cgAssets || []), initialAutoCgAsset] }
           : turn;
 
+        const sheetCount = workspaceResolved.nextPersisted.filter(
+          (p) => resolvePanelDisplayMode(p) === 'sheet',
+        ).length;
+        const totalPersistedCount = workspaceResolved.nextPersisted.length;
+
         bumpStateMutationNonce();
         return {
           content: [{ type: 'text', text: commitText }],
@@ -1481,6 +1510,8 @@ async function handleTool(req: CallToolRequest) {
               ...(revisionNumber ? { revisionNumber } : {}),
               outputMode,
               cgMode: cgPolicyForBar.mode,
+              sheetCount,
+              totalPersistedCount,
               estimatedArcTokens,
               warnTokenK: camp.warnTokenK || 300,
               cacheHitRatePct: liveTel?.cacheHitRatePct ?? null,

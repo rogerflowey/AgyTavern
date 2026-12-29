@@ -48,6 +48,22 @@ import {
 } from '../shared/types.js';
 import { parseFloorCoordString, type FloorCoord } from '../shared/recall.js';
 import {
+  branchHudFile,
+  branchPanelsDir,
+  panelMarkdownFilename,
+  readBranchStateWorkspace,
+} from '../shared/branch-workspace.js';
+import {
+  extractMarkdownHeadings,
+  readPersistedPanelsFromVars,
+  resolvePanelDisplayMode,
+} from '../shared/panel-ledger.js';
+import {
+  computeHudChangedKeys,
+  readLiveHudFromVars,
+  renderHudTemplate,
+} from '../shared/hud-state.js';
+import {
   resolveAgySidecarConversation,
   type UiSessionContext,
 } from './session-context.js';
@@ -408,6 +424,8 @@ export function computeQuickStateVersion(
     parts.push(statSigSafe(arcFile));
     if (br) {
       parts.push(statSigSafe(path.join(campDir, 'branches', br.id, 'vars.json')));
+      parts.push(statSigSafe(path.join(campDir, 'branches', br.id, 'state', 'hud.json')));
+      parts.push(String(getAssetTreeMtimeSig(path.join(campDir, 'branches', br.id, 'state', 'panels'))));
       const brTp = resolveTranscriptPath(br.transcriptPath, br.conversationId);
       if (brTp) {
         parts.push(statSigSafe(brTp));
@@ -857,6 +875,73 @@ export function buildStatePayload(
     branches.find((b) => b.conversationId)?.conversationId ||
     undefined;
 
+  const branchVars = activeCampaign
+    ? store.getCampaignVars(activeCampaign.id, activeBranch?.id)
+    : {};
+  const diskState =
+    activeCampaign && activeBranch
+      ? readBranchStateWorkspace(store, activeCampaign.id, activeBranch.id)
+      : null;
+  const varsPersistedPanels = readPersistedPanelsFromVars(branchVars);
+  const varsUpdatedFloorByKey = new Map(
+    varsPersistedPanels.map((p) => [p.key, p.updatedFloor]),
+  );
+  const effectivePersistedPanels =
+    diskState && diskState.initialized
+      ? diskState.panels.map((p) => ({
+          ...p,
+          ...(varsUpdatedFloorByKey.get(p.key) !== undefined
+            ? { updatedFloor: varsUpdatedFloorByKey.get(p.key) }
+            : {}),
+        }))
+      : varsPersistedPanels;
+  const liveHud =
+    diskState && diskState.initialized && diskState.hud !== undefined
+      ? diskState.hud
+      : readLiveHudFromVars(branchVars);
+  const latestTurn = allVisibleTurns[allVisibleTurns.length - 1];
+  const prevTurn =
+    allVisibleTurns.length >= 2 ? allVisibleTurns[allVisibleTurns.length - 2] : undefined;
+  const prevHudForRender = prevTurn?.hud ?? {};
+  const hudChangedKeys = computeHudChangedKeys(prevHudForRender, liveHud);
+  const renderCtx = {
+    prevHud: prevHudForRender,
+    changedKeys: hudChangedKeys,
+    floor: latestTurn?.floor ?? 0,
+    arc: activeBranch?.arcNumber ?? activeCampaign?.arcNumber ?? 1,
+  };
+  const panelsDirPath =
+    activeCampaign && activeBranch
+      ? branchPanelsDir(store, activeCampaign.id, activeBranch.id)
+      : undefined;
+  const hudFilePath =
+    activeCampaign && activeBranch
+      ? branchHudFile(store, activeCampaign.id, activeBranch.id)
+      : undefined;
+  const renderedSheets = effectivePersistedPanels.map((p) => {
+    const titleRes = renderHudTemplate(p.title, liveHud, renderCtx);
+    const contentRes = renderHudTemplate(p.content, liveHud, renderCtx);
+    const renderedContent = contentRes.output;
+    const renderError = titleRes.error || contentRes.error;
+    return {
+      key: p.key,
+      title: titleRes.output,
+      rawTitle: p.title,
+      display: resolvePanelDisplayMode(p),
+      ...(p.category ? { category: p.category } : {}),
+      ...(typeof p.order === 'number' ? { order: p.order } : {}),
+      collapsible: p.collapsible !== false,
+      defaultCollapsed: Boolean(p.defaultCollapsed),
+      renderedContent,
+      rawContent: p.content,
+      headings: extractMarkdownHeadings(renderedContent),
+      charCount: p.content.length,
+      ...(typeof p.updatedFloor === 'number' ? { updatedFloor: p.updatedFloor } : {}),
+      ...(renderError ? { renderError } : {}),
+      ...(panelsDirPath ? { filePath: path.join(panelsDirPath, panelMarkdownFilename(p.key)) } : {}),
+    };
+  });
+
   return {
     config,
     ...(isAgySidecar ? { agySidecar: true } : {}),
@@ -965,7 +1050,10 @@ export function buildStatePayload(
     triggeredLore,
     tasteAnchors,
     dataWarnings: getDataWarnings(rt, Boolean(opts.forceCatalogRefresh)),
-    campaignVars: activeCampaign ? store.getCampaignVars(activeCampaign.id, activeBranch?.id) : {},
+    campaignVars: branchVars,
+    liveHud,
+    sheets: renderedSheets,
+    ...(hudFilePath ? { hudFilePath } : {}),
     sixDimTemplate: activePreset?.compactionTemplate?.trim() || SIX_DIM_ARCHIVE_TEMPLATE,
     stCatalog: getStCatalog(rt, Boolean(opts.forceCatalogRefresh)),
     serverVersion: AGY_TAVERN_VERSION,

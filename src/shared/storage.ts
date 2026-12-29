@@ -1021,6 +1021,7 @@ export class TavernStore {
         | 'tags'
         | 'hud'
         | 'panels'
+        | 'updatedSheets'
         | 'varsSnapshot'
         | 'amendInstruction'
         | 'cgCue'

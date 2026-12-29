@@ -56,6 +56,26 @@ for (const sub of ['ui', 'hooks', 'shared', 'core']) {
   }
 }
 
+const commonBanner = [
+  "import { createRequire as __agyCreateRequire } from 'node:module';",
+  'const require = __agyCreateRequire(import.meta.url);',
+].join('\n');
+
+// 2a. Bundle `shared/hud-state.js` standalone (inlining `liquidjs`) so hooks & studio-cli
+//     in `.plugin-dist/` run with ZERO runtime `node_modules`.
+await esbuild.build({
+  entryPoints: [path.join(repoRoot, 'src', 'shared', 'hud-state.ts')],
+  outfile: path.join(targetDir, 'dist', 'shared', 'hud-state.js'),
+  bundle: true,
+  platform: 'node',
+  target: 'node20',
+  format: 'esm',
+  minify: false,
+  keepNames: true,
+  banner: { js: commonBanner },
+  logLevel: 'warning',
+});
+
 // 2b. Bundle `scripts/studio-cli.mjs` inside the installed global plugin so `rp-studio-editor`
 //     can always execute it from any user workspace (even outside the AgyTavern directory).
 fs.mkdirSync(path.join(targetDir, 'scripts'), { recursive: true });
@@ -63,11 +83,6 @@ fs.copyFileSync(
   path.join(repoRoot, 'scripts', 'studio-cli.mjs'),
   path.join(targetDir, 'scripts', 'studio-cli.mjs'),
 );
-
-const commonBanner = [
-  "import { createRequire as __agyCreateRequire } from 'node:module';",
-  'const require = __agyCreateRequire(import.meta.url);',
-].join('\n');
 
 // 3. Bundle MCP Server into a standalone ESM file so `.plugin-dist/` needs ZERO node_modules
 const bundledServerOut = path.join(targetDir, 'dist', 'server', 'index.js');

@@ -1,5 +1,6 @@
 import type { RpMode, StoryTurn } from './types.js';
 import { formatPanelForModelText } from './panel-ledger.js';
+import { formatHudInlineSummary } from './hud-state.js';
 
 export const MAX_SAFE_MCP_RECALL_CHARS = 3400;
 
@@ -141,9 +142,8 @@ function buildTurnSearchText(turn: StoryTurn): string {
     }
   }
   if (turn.hud && typeof turn.hud === 'object') {
-    for (const [k, v] of Object.entries(turn.hud)) {
-      parts.push(`${k} ${v}`);
-    }
+    const hudText = formatHudInlineSummary(turn.hud, 64, 2000);
+    if (hudText) parts.push(hudText);
   }
   return parts.filter(Boolean).join('\n');
 }
@@ -243,10 +243,8 @@ function formatSingleHit(hit: RecallHit, summaryOnly = false, includePanels = fa
   }
 
   if (turn.hud && Object.keys(turn.hud).length > 0) {
-    const hudStr = Object.entries(turn.hud)
-      .map(([k, v]) => `${k}=${v}`)
-      .join(' | ');
-    lines.push(`- **实时状态 (HUD)**: ${hudStr}`);
+    const hudStr = formatHudInlineSummary(turn.hud);
+    if (hudStr) lines.push(`- **实时状态 (HUD)**: ${hudStr}`);
   }
 
   if (turn.userMessage?.trim()) {

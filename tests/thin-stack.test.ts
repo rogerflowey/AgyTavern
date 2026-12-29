@@ -293,13 +293,15 @@ describe('Thin-stack context, directorNotes, lore budgets, and stability fixes',
 
     const panelMd = formatPersistedPanelsForRehydration(
       [
-        { key: 'hud_fx', title: '装饰栏', content: 'x'.repeat(800), collapsible: true, defaultCollapsed: true, priority: 'low', updatedFloor: 1 },
-        { key: 'character_ledger', title: '人物档案', content: '核心角色状态', collapsible: true, defaultCollapsed: false, priority: 'core', updatedFloor: 1 },
+        { key: 'hud_fx', title: '装饰栏', content: 'x'.repeat(800), display: 'inline', collapsible: true, defaultCollapsed: true, priority: 'low', updatedFloor: 1 },
+        { key: 'character_ledger', title: '人物档案', content: '核心角色状态', display: 'sheet', collapsible: true, defaultCollapsed: false, priority: 'core', updatedFloor: 1 },
       ],
       600,
     );
-    expect(panelMd).toContain('核心角色状态');
-    expect(panelMd).toContain('[已折叠，未展开] 装饰栏');
+    expect(panelMd).toContain('## 当前分支面板与档案目录');
+    expect(panelMd).toContain('character_ledger.md');
+    expect(panelMd).toContain('hud_fx.md');
+    expect(panelMd).not.toContain('核心角色状态');
     expect(panelMd).not.toContain('rp_memory_ops');
   });
 

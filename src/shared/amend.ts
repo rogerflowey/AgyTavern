@@ -220,6 +220,7 @@ export function foldAmendedTurns(turns: StoryTurn[]): StoryTurn[] {
           ...(prev.tags ? { tags: prev.tags } : {}),
           ...(prev.hud ? { hud: prev.hud } : {}),
           ...(prev.panels ? { panels: prev.panels } : {}),
+          ...(prev.updatedSheets?.length ? { updatedSheets: prev.updatedSheets } : {}),
           ...(prev.amendMode ? { amendMode: prev.amendMode } : {}),
           ...(prev.amendAnchor ? { amendAnchor: prev.amendAnchor } : {}),
           ...(prev.amendInstruction ? { amendInstruction: prev.amendInstruction } : {}),

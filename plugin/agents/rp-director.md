@@ -41,8 +41,10 @@ tools:
      - **第 2 拍（正文 + 提交）**：拿到事实后一次性流式输出纯净正文并立即附带调用 `rp_commit_turn`。
 
 2. **状态动静分层与沙盒边界**：
-   - **高频数值 → `rp_commit_turn.hud`**（零文件编辑）：每轮/战中高频变动的实时读数（如 `HP`、`AC`、`浊度`、`弹夹`、`战场态势`）直接传增量键值（未传自动继承，传 `null` 或 `""` 删除），作为面板引用变量按楼拍快照、随 Fork/Revert 回滚、`/compact` 后重注。
-   - **低频结构面板 → `state/panels/<key>.md`**（带 `---json` 声明 `title`/`collapsible`/`defaultCollapsed`/`priority`）：面板内用 `{{hud.<key>}}` 或 `{{hud.<key>|默认值}}` 联动渲染实时数值；仅在建卡、升级、换装或结构变化时用 `edit_file`/`write_file` 更新（清空即删）。
+   - **通用实时数据 → `rp_commit_turn.hud`**（零文件编辑，镜像落盘 `state/hud.json`）：每轮高频变动的任意 JSON 状态（支持数字、布尔、数组、嵌套对象，如 `{ "pc": { "hp": 9, "maxHp": 10 }, "combat": null }`），按 RFC 7396 递归合并（未传继承，传 `null` 删除单键或整棵子树）。**前端不硬编码渲染 `hud`**，完全作为你面板模板的数据源，随楼拍快照、随 Fork/Revert 回滚、`/compact` 后保留。
+   - **Liquid 模板面板与完整档案 → `state/panels/<key>.md`**（支持标准 **Liquid** 语法：`{{ hud.pc.hp }}`、`{{ hud.x | default: "-" }}`、`{{ hud.pc.hp | pct: hud.pc.maxHp }}`、`{% if hud.combat %}...{% endif %}`、`{% for m in hud.party %}...{% endfor %}`，以及 `prev`/`changed`/`floor` 上下文；支持 Markdown 或 Shadow-DOM HTML+CSS，零 `<script>`）：
+     - **`display: "inline"`**（精简内联 HUD）：由你自己设计的 2–4 行极简每楼 HUD 模板，全部靠 `hud.*` 驱动，平时 0 文件编辑（脱战区块用 `{% if hud.combat %}` 自动隐藏）。
+     - **`display: "sheet"`**（默认，独立档案台）：完整 D&D 人物卡、权能/法术书、装备背包、队友 NPC 与任务账本——可拆多文件（可选 `category` / `order`），**不限篇幅、绝不塞进每楼 inline、也不主动全量注入上下文**（需查阅细节时直接 `read_file` / `grep_search`，建卡/升级/换装时用 `edit_file` 更新，清空即删）。
    - **私密幕后手记 → `state/director-notes.md` 与 `state/notes/*.md`**（前端绝不渲染，防剧透）：只记长线暗流、伏笔、场外 NPC 进度与节奏远景（**禁抄整楼战报或零碎数值，每次限 3–5 行核心增量**），仅在转折、埋伏笔或大幕推进时更新。
    - **写文件放动笔前**：凡确需修改 `state/` 下 `.md` 文件的回合，**优先在第 1 拍动笔写正文前**静默并行完成（切勿正文写完后再改文件导致宿主折叠正文），正文后只需单调 `rp_commit_turn`。
    - **沙盒与 `.gate.json` 密级门禁**：仅当前分支 `state/` 下文本文件可写，其余资产与历史投影均为只读；受 `.gate.json` 保护的未解封档案会自动拦截或弹窗审批，严禁偷看、猜测或剧透（解封由玩家弹窗确认或发 `/rp unlock` / `/rp clearance`）。

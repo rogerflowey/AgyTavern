@@ -12,19 +12,24 @@ import { runPostToolUse } from '../src/hooks/post-tool-use.js';
 import { runPreInvocation } from '../src/hooks/pre-invocation.js';
 import {
   applyHudPatch,
+  formatHudInlineSummary,
   formatLiveHudForRehydration,
   interpolateHudTemplate,
   interpolatePanelsWithHud,
   LIVE_HUD_VAR_KEY,
-  MAX_LIVE_HUD_KEYS,
+  MAX_HUD_KEYS_PER_OBJECT,
   normalizeHudPatchInput,
   readLiveHudFromVars,
+  renderHudTemplate,
 } from '../src/shared/hud-state.js';
 import {
   branchDirectorNotesFile,
   branchHistoryFloorFile,
+  branchHudFile,
   branchPanelsDir,
 } from '../src/shared/branch-workspace.js';
+import { createAppEngineRuntime, buildStatePayload } from '../src/core/state-builder.js';
+import { handleUiDispatch } from '../src/core/ui-dispatcher.js';
 import {
   getBranchAncestryTurns,
   reconcileBranchVarsOnRevert,
@@ -58,8 +63,8 @@ afterEach(() => {
   }
 });
 
-describe('Hot/Cold Live HUD state engine (unit)', () => {
-  it('parses, merges incrementally, deletes keys via null/empty, and enforces key cap while preserving freshly updated keys', () => {
+describe('Hot/Cold Live HUD state engine & Liquid template renderer (unit)', () => {
+  it('merges via RFC 7396 (nested objects, numbers, arrays, dot-paths, subtree null deletion) and enforces key cap', () => {
     expect(normalizeHudPatchInput(undefined)).toEqual({ hasInput: false, patch: {} });
     expect(normalizeHudPatchInput(null)).toEqual({ hasInput: false, patch: {} });
 
@@ -68,30 +73,49 @@ describe('Hot/Cold Live HUD state engine (unit)', () => {
       AC: 16,
       浊度: '28%',
       战场态势: '交战中',
+      pc: { hp: 9, maxHp: 10, conditions: ['满热荷'] },
+      combat: { round: 1, active: true },
     });
     expect(initPatch.hasInput).toBe(true);
     const step1 = applyHudPatch({}, initPatch.patch);
     expect(step1.changed).toBe(true);
     expect(step1.nextHud).toEqual({
       HP: '34/34',
-      AC: '16',
+      AC: 16,
       浊度: '28%',
       战场态势: '交战中',
+      pc: { hp: 9, maxHp: 10, conditions: ['满热荷'] },
+      combat: { round: 1, active: true },
     });
 
-    // Incremental update preserves order and untouched keys
-    const step2 = applyHudPatch(step1.nextHud, { HP: '22/34', 弹夹: '4/6' });
+    // Incremental nested & dot-path update preserves sibling keys
+    const step2Patch = normalizeHudPatchInput({
+      HP: '22/34',
+      弹夹: '4/6',
+      'pc.hp': 7,
+      combat: { round: 2 },
+    });
+    const step2 = applyHudPatch(step1.nextHud, step2Patch.patch);
     expect(step2.changed).toBe(true);
-    expect(Object.keys(step2.nextHud)).toEqual(['HP', 'AC', '浊度', '战场态势', '弹夹']);
     expect(step2.nextHud.HP).toBe('22/34');
-    expect(step2.nextHud.AC).toBe('16');
+    expect(step2.nextHud.AC).toBe(16);
     expect(step2.nextHud['弹夹']).toBe('4/6');
+    expect(step2.nextHud.pc).toEqual({ hp: 7, maxHp: 10, conditions: ['满热荷'] });
+    expect(step2.nextHud.combat).toEqual({ round: 2, active: true });
+    expect(step2.changedKeys).toContain('pc.hp');
+    expect(step2.changedKeys).toContain('combat.round');
 
-    // Deletion via null and empty string
-    const step3 = applyHudPatch(step2.nextHud, { 战场态势: null, 弹夹: '   ' });
+    // Deletion via null (single key & entire subtree) and empty string
+    const step3 = applyHudPatch(step2.nextHud, {
+      战场态势: null,
+      弹夹: '   ',
+      combat: null,
+    });
     expect(step3.changed).toBe(true);
-    expect(step3.deletedKeys).toEqual(['战场态势', '弹夹']);
-    expect(step3.nextHud).toEqual({ HP: '22/34', AC: '16', 浊度: '28%' });
+    expect(step3.nextHud['战场态势']).toBeUndefined();
+    expect(step3.nextHud['弹夹']).toBeUndefined();
+    expect(step3.nextHud.combat).toBeUndefined();
+    expect(step3.deletedKeys).toContain('combat.round');
 
     // Array fallback
     const arrParsed = normalizeHudPatchInput(['HP: 20/34', '浊度：35%']);
@@ -99,55 +123,84 @@ describe('Hot/Cold Live HUD state engine (unit)', () => {
 
     // Key cap enforcement keeps newly written key
     const fullHud: Record<string, string> = {};
-    for (let i = 1; i <= MAX_LIVE_HUD_KEYS; i += 1) {
+    for (let i = 1; i <= MAX_HUD_KEYS_PER_OBJECT; i += 1) {
       fullHud[`K${i}`] = `v${i}`;
     }
     const capped = applyHudPatch(fullHud, { 新键: '重要读数' });
-    expect(Object.keys(capped.nextHud).length).toBe(MAX_LIVE_HUD_KEYS);
+    expect(Object.keys(capped.nextHud).length).toBe(MAX_HUD_KEYS_PER_OBJECT);
     expect(capped.nextHud['新键']).toBe('重要读数');
     expect(capped.nextHud.K1).toBeUndefined();
+
+    // Inline flattening handles nested objects & arrays cleanly
+    expect(formatHudInlineSummary({ pc: { hp: 7, maxHp: 10 }, tags: ['a', 'b'] })).toBe(
+      'pc.hp=7 | pc.maxHp=10 | tags=[a, b]',
+    );
   });
 
-  it('interpolates {{hud.<key>}} and {{hud.<key>|fallback}} cleanly without mutating raw panel templates', () => {
+  it('renders standard Liquid templates (if/for/pct/changed/CJK) + legacy {{hud.k|fallback}} safely without FS or prototype access', () => {
     const rawPanel: StoryPanel = {
-      key: 'character_sheet_hud',
-      title: '📋 人物卡 ({{hud.HP}})',
+      key: 'inline_hud',
+      title: '📋 抬头 ({{hud.HP}})',
       content: [
-        '- **HP**：{{hud.HP}} · **AC**：{{ hud.AC }}',
+        '- **HP**：{{hud.HP}} · **AC**：{{ hud.AC }} · 血条 {{ hud.pc.hp | pct: hud.pc.maxHp }}%',
         '- **浊度**：{{hud.浊度|-}}',
         '- **战场态势**：{{hud.战场态势|非战斗}}',
         '- **缺失键**：{{hud.不存在}}',
+        '{% if hud.combat %}⚔ 第{{ hud.combat.round }}轮{% else %}🕊 非战斗{% endif %}',
+        '{% if changed contains "pc.hp" %}⚡HP已变动{% endif %}',
+        '{% for m in hud.party %}[{{ m.name }} {{ m.hp }}/{{ m.maxHp }}]{% endfor %}',
       ].join('\n'),
+      display: 'inline',
       collapsible: true,
-      defaultCollapsed: true,
+      defaultCollapsed: false,
     };
 
-    const rendered = interpolatePanelsWithHud([rawPanel], {
-      HP: '22/34',
-      AC: '16',
-      浊度: '41%',
-    });
+    const rendered = interpolatePanelsWithHud(
+      [rawPanel],
+      {
+        HP: '22/34',
+        AC: 16,
+        浊度: '41%',
+        pc: { hp: 7, maxHp: 10 },
+        combat: { round: 2 },
+        party: [{ name: '科瓦连科', hp: 3, maxHp: 18 }],
+      },
+      { changedKeys: ['pc.hp'] },
+    );
 
-    expect(rendered[0].title).toBe('📋 人物卡 (22/34)');
-    expect(rendered[0].content).toContain('- **HP**：22/34 · **AC**：16');
+    expect(rendered[0].title).toBe('📋 抬头 (22/34)');
+    expect(rendered[0].content).toContain('- **HP**：22/34 · **AC**：16 · 血条 70%');
     expect(rendered[0].content).toContain('- **浊度**：41%');
     expect(rendered[0].content).toContain('- **战场态势**：非战斗');
-    expect(rendered[0].content).toContain('- **缺失键**：-');
+    expect(rendered[0].content).toContain('- **缺失键**：');
+    expect(rendered[0].content).toContain('⚔ 第2轮');
+    expect(rendered[0].content).toContain('⚡HP已变动');
+    expect(rendered[0].content).toContain('[科瓦连科 3/18]');
 
     // Original raw template untouched
     expect(rawPanel.content).toContain('{{hud.HP}}');
-    expect(rawPanel.content).toContain('{{hud.战场态势|非战斗}}');
+    expect(rawPanel.content).toContain('{% if hud.combat %}');
 
-    // Fast path for panels without '{{'
+    // Sandbox: filesystem include blocked, prototype access empty, syntax error never throws
+    const incRes = renderHudTemplate('{% include "/etc/passwd" %}', {});
+    expect(incRes.error).toBeTruthy();
+    expect(incRes.output).not.toContain('root:');
+    expect(interpolateHudTemplate('{{ hud.constructor }}{{ hud.__proto__ }}', { a: 1 })).toBe('');
+
+    // Fast path for panels without '{{' or '{%'
     const plain = '无占位符正文';
     expect(interpolateHudTemplate(plain, { HP: '10/10' })).toBe(plain);
 
-    // Rehydration formatting
+    // Rehydration formatting emits clean JSON block
     expect(formatLiveHudForRehydration({})).toBe('');
-    const rehyd = formatLiveHudForRehydration({ HP: '22/34', 浊度: '41%' });
-    expect(rehyd).toContain('## 当前实时热状态');
-    expect(rehyd).toContain('- **HP**：22/34');
-    expect(rehyd).toContain('- **浊度**：41%');
+    const rehyd = formatLiveHudForRehydration(
+      { HP: '22/34', pc: { hp: 7 } },
+      { hudFile: '/tmp/state/hud.json' },
+    );
+    expect(rehyd).toContain('## 当前实时状态数据');
+    expect(rehyd).toContain('/tmp/state/hud.json');
+    expect(rehyd).toContain('"HP": "22/34"');
+    expect(rehyd).toContain('"hp": 7');
   });
 });
 
@@ -194,14 +247,16 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
     const branchId = bound!.branch.id;
     const panelsDir = branchPanelsDir(store, camp.id, branchId);
     const sheetPath = path.join(panelsDir, 'character_sheet_hud.md');
+    const fullDossierPath = path.join(panelsDir, 'full_dnd_sheet.md');
 
     const rawTemplateMarkdown = [
       '---json',
       JSON.stringify(
         {
-          title: '📋 TTS 5e 人物卡 & 实时态势 HUD',
+          title: '📋 实时态势 HUD',
+          display: 'inline',
           collapsible: true,
-          defaultCollapsed: true,
+          defaultCollapsed: false,
           priority: 'core',
         },
         null,
@@ -217,6 +272,21 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
       '- **职阶**：星轨策士 Lv.3',
     ].join('\n');
     fs.writeFileSync(sheetPath, rawTemplateMarkdown, 'utf8');
+
+    // Full D&D character sheet (`display: "sheet"` by default): never dumped inline, rendered in Sheets tab!
+    fs.writeFileSync(
+      fullDossierPath,
+      [
+        '---json',
+        JSON.stringify({ title: '📜 完整 D&D 5e 人物卡', category: '角色卡', order: 1 }, null, 2),
+        '---',
+        '## 六维与豁免',
+        '- HP {{ hud.HP }} · AC {{ hud.AC }}',
+        '## 固有权能与法术书',
+        '- 霜灯虹吸 S1–S4 完整条目',
+      ].join('\n'),
+      'utf8',
+    );
 
     const serverEntry = path.resolve(process.cwd(), 'dist', 'server', 'index.js');
     const transport = new StdioClientTransport({
@@ -277,12 +347,19 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
       expect(turn1).toBeTruthy();
       expect(turn1!.hud).toEqual({
         HP: '34/34',
-        AC: '16',
+        AC: 16,
         浊度: '28%',
         弹夹: '6/6',
         战场态势: '交战中 · 轮次 1',
       });
-      // Rendered panel on StoryTurn & TurnBar shows live interpolated values
+      // `state/hud.json` mirrored cleanly on disk!
+      expect(JSON.parse(fs.readFileSync(branchHudFile(store, camp.id, branchId), 'utf8'))).toEqual(
+        turn1!.hud,
+      );
+      // Only `display: "inline"` panel enters TurnBar `turn.panels`; full `sheet` stays out of inline!
+      expect(turn1!.panels?.map((p) => p.key)).toEqual(['character_sheet_hud']);
+      expect(turn1!.updatedSheets).toEqual([{ key: 'full_dnd_sheet', title: '📜 完整 D&D 5e 人物卡' }]);
+      // Rendered inline panel shows live Liquid-interpolated values
       expect(turn1!.panels?.[0]?.content).toContain('HP 34/34 · AC 16');
       expect(turn1!.panels?.[0]?.content).toContain('28% · 弹夹 6/6');
       expect(turn1!.panels?.[0]?.content).toContain('交战中 · 轮次 1');
@@ -291,14 +368,31 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
       expect(diskAfterT1).toContain('{{hud.HP}}');
       expect(diskAfterT1).toContain('{{hud.战场态势|非战斗}}');
       const persistedAfterT1 = readPersistedPanelsFromVars(store.getCampaignVars(camp.id, branchId));
-      expect(persistedAfterT1[0].content).toContain('{{hud.HP}}');
-      // History projection records both HUD line and interpolated panel
+      expect(persistedAfterT1.find((p) => p.key === 'character_sheet_hud')?.content).toContain(
+        '{{hud.HP}}',
+      );
+      // History projection records both HUD line and interpolated inline panel (without dumping full_dnd_sheet!)
       const floor1Md = fs.readFileSync(branchHistoryFloorFile(store, camp.id, branchId, 1), 'utf8');
       expect(floor1Md).toContain('- **实时状态 (HUD)**：HP=34/34 | AC=16 | 浊度=28%');
       expect(floor1Md).toContain('HP 34/34 · AC 16');
+      expect(floor1Md).not.toContain('霜灯虹吸 S1–S4 完整条目');
 
-      // Record Turn 1 commit marker + Turn 2 transcript
+      // Record Turn 1 commit marker (host appends tool result immediately)
       appendTranscriptEvent('GENERIC', `✦ 第 #1 楼已归档 [id:${turn1!.id}]`);
+
+      // Sidecar state-builder exposes live rendered `sheets` (including full_dnd_sheet + extracted headings!)
+      const rt = createAppEngineRuntime(store, { brainRootDir: path.join(root, 'no-brain') });
+      const uiState = buildStatePayload(rt, {
+        campaignId: camp.id,
+        branchId,
+        sessionCtx: { host: 'global' },
+      });
+      const fullSheetUi = uiState.sheets.find((s) => s.key === 'full_dnd_sheet');
+      expect(fullSheetUi?.display).toBe('sheet');
+      expect(fullSheetUi?.renderedContent).toContain('HP 34/34 · AC 16');
+      expect(fullSheetUi?.headings.map((h) => h.text)).toEqual(['六维与豁免', '固有权能与法术书']);
+
+      // Turn 2 transcript
       appendTranscriptEvent('USER_INPUT', '连射两发压制');
       appendTranscriptEvent('PLANNER_RESPONSE', '一发碎片擦过护片，她反手连射两发。');
 
@@ -333,11 +427,13 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
       const turn2 = res2.structuredContent?.turnBar?.turn;
       expect(turn2!.hud).toEqual({
         HP: '22/34',
-        AC: '16', // auto-inherited!
+        AC: 16, // auto-inherited!
         浊度: '41%',
         弹夹: '4/6',
         战场态势: '交战中 · 轮次 2',
       });
+      // Unchanged full_dnd_sheet does NOT re-emit updatedSheets on Turn 2
+      expect(turn2!.updatedSheets).toBeUndefined();
       // Panel auto-updated via {{hud.*}} without any disk edit!
       expect(turn2!.panels?.[0]?.content).toContain('HP 22/34 · AC 16');
       expect(turn2!.panels?.[0]?.content).toContain('41% · 弹夹 4/6');
@@ -377,7 +473,7 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
       const turn3 = res3.structuredContent?.turnBar?.turn;
       expect(turn3!.hud).toEqual({
         HP: '22/34',
-        AC: '16',
+        AC: 16,
         浊度: '15%',
         弹夹: '4/6',
       });
@@ -416,7 +512,7 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
       const turn3v2 = res3v2.structuredContent?.turnBar?.turn;
       expect(turn3v2?.hud).toEqual({
         HP: '22/34',
-        AC: '16',
+        AC: 16,
         浊度: '15%',
         弹夹: '4/6',
       });
@@ -454,7 +550,7 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
       })) as { structuredContent?: { turnBar?: { turn: StoryTurn } } };
       expect(res3v3.structuredContent?.turnBar?.turn?.hud).toEqual({
         HP: '22/34',
-        AC: '16',
+        AC: 16,
         浊度: '12%',
         弹夹: '4/6',
       });
@@ -468,7 +564,7 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
       const curVars = store.getCampaignVars(camp.id, branchId);
       expect(readLiveHudFromVars(curVars)).toEqual({
         HP: '22/34',
-        AC: '16',
+        AC: 16,
         浊度: '12%',
         弹夹: '4/6',
       });
@@ -482,9 +578,13 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
         campaignVars: curVars,
       });
       const sessText = sess.sections.join('\n\n');
-      expect(sessText).toContain('## 当前实时热状态');
-      expect(sessText).toContain('- **HP**：22/34');
-      expect(sessText).toContain('- **浊度**：12%');
+      expect(sessText).toContain('## 当前实时状态数据');
+      expect(sessText).toContain('"HP": "22/34"');
+      expect(sessText).toContain('"浊度": "12%"');
+      // Directory manifest lists files without dumping sheet body prose
+      expect(sessText).toContain('## 当前分支面板与档案目录');
+      expect(sessText).toContain('full_dnd_sheet.md');
+      expect(sessText).not.toContain('霜灯虹吸 S1–S4 完整条目');
       // `_liveHud` is `_`-prefixed so never dumped raw in Campaign Vars JSON
       expect(sessText).not.toContain(LIVE_HUD_VAR_KEY);
 
@@ -499,7 +599,7 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
         campaignVars: curVars,
       });
       const rehydText = rehyd.sections.join('\n\n');
-      expect(rehydText).toContain('## 当前实时热状态');
+      expect(rehydText).toContain('## 当前实时状态数据');
       expect(rehydText).toContain('- **实时状态 (HUD)**：HP=22/34 | AC=16 | 浊度=12% | 弹夹=4/6');
 
       // ---- Recall indexes & renders HUD snapshots ----
@@ -544,12 +644,16 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
       expect(reverted.rolledBack).toBe(true);
       expect(readLiveHudFromVars(reverted.vars)).toEqual({
         HP: '34/34',
-        AC: '16',
+        AC: 16,
         浊度: '28%',
         弹夹: '6/6',
         战场态势: '交战中 · 轮次 1',
       });
       expect(fs.readFileSync(sheetPath, 'utf8')).toContain('{{hud.HP}}');
+      // state/hud.json rolled back on disk too!
+      expect(JSON.parse(fs.readFileSync(branchHudFile(store, camp.id, branchId), 'utf8')).HP).toBe(
+        '34/34',
+      );
 
       // ---- Fork from Turn 1 inherits Turn 1's _liveHud cleanly & stays isolated ----
       const forkTrPath = path.join(root, 'transcript-fork.jsonl');
@@ -587,11 +691,61 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
       const forked = forkedRes!.branch;
       expect(readLiveHudFromVars(store.getCampaignVars(camp.id, forked.id))).toEqual({
         HP: '34/34',
-        AC: '16',
+        AC: 16,
         浊度: '28%',
         弹夹: '6/6',
         战场态势: '交战中 · 轮次 1',
       });
+      // UI dispatcher `save_sheet`, `save_hud`, and `delete_sheet` round-trip cleanly
+      const uiRt = createAppEngineRuntime(store, { brainRootDir: path.join(root, 'no-brain') });
+      const saveSheetRes = await handleUiDispatch(uiRt, {
+        action: 'update_campaign',
+        payload: {
+          action: 'save_sheet',
+          campaignId: camp.id,
+          branchId: forked.id,
+          key: 'inventory',
+          title: '🎒 装备与背包',
+          display: 'sheet',
+          category: '背包',
+          order: 2,
+          content: '## 随身武装\n- 9mm 手枪 (HP {{ hud.HP }})',
+        },
+        sessionCtx: { host: 'global' },
+      });
+      expect(saveSheetRes.isError).toBeFalsy();
+      expect(fs.existsSync(path.join(branchPanelsDir(store, camp.id, forked.id), 'inventory.md'))).toBe(
+        true,
+      );
+      const saveHudRes = await handleUiDispatch(uiRt, {
+        action: 'update_campaign',
+        payload: {
+          action: 'save_hud',
+          campaignId: camp.id,
+          branchId: forked.id,
+          hud: { HP: '19/34', pc: { hp: 19, maxHp: 34 } },
+        },
+        sessionCtx: { host: 'global' },
+      });
+      expect(saveHudRes.isError).toBeFalsy();
+      const forkedSheets = (
+        saveHudRes.structuredContent?.sheets as Array<{ key: string; renderedContent: string }>
+      ) || [];
+      expect(forkedSheets.find((s) => s.key === 'inventory')?.renderedContent).toContain('HP 19/34');
+      const delSheetRes = await handleUiDispatch(uiRt, {
+        action: 'update_campaign',
+        payload: {
+          action: 'delete_sheet',
+          campaignId: camp.id,
+          branchId: forked.id,
+          key: 'inventory',
+        },
+        sessionCtx: { host: 'global' },
+      });
+      expect(delSheetRes.isError).toBeFalsy();
+      expect(fs.existsSync(path.join(branchPanelsDir(store, camp.id, forked.id), 'inventory.md'))).toBe(
+        false,
+      );
       // Mutating forked branch _liveHud does not touch main branch
       store.mergeCampaignVars(
         camp.id,
@@ -654,7 +808,7 @@ describe('Hot/Cold Live HUD end-to-end lifecycle (MCP commit, interpolation, ame
       [
         '---json',
         JSON.stringify(
-          { title: '📋 人物卡', collapsible: true, defaultCollapsed: false, priority: 'core' },
+          { title: '📋 人物卡', display: 'inline', collapsible: true, defaultCollapsed: false, priority: 'core' },
           null,
           2,
         ),

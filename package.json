@@ -19,6 +19,7 @@
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.12.1",
+    "liquidjs": "^10.31.2",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "ws": "^8.23.1",
